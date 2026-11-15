@@ -170,6 +170,7 @@ is left as it is (or commented out).
 | `keda_enabled` | KEDA event-driven autoscaling (on OpenShift: the Custom Metrics Autoscaler). Default `false` |
 | `velero_enabled` | Whether the backup mechanism (Velero) is deployed. Default `false`; needs snapshot-capable storage (`nfs` or `ceph`) |
 | `kata_containers_enabled`, `kata_runtime` | Kata Containers microVM runtime for the Agent Toolkit sandbox. Default `false`; runtime `kata-fc` (Firecracker, default), `kata-qemu` or `both` — see [Kata Containers](#kata-containers) |
+| `kata_confidential_runtime` | A confidential runtime next to `kata_runtime`: `kata-qemu-tdx` (Intel® TDX Trust Domains) or `kata-qemu-coco-dev` (the same flow in a normal VM, for testing). Default `""` — see [Kata Containers](#kata-containers) |
 | `storage_backend` | Where persistent data lives: `local-path` (default), `nfs`, `ceph`, `netapp-trident` or `custom`. Must be shared storage for multi-node — see [Storage](#storage) |
 | `storage_custom_storageclass`, `storage_custom_rwx` | `custom` only: the StorageClass to use (required), and `false` for a class several nodes cannot share (default `true`) |
 | `object_store_backend` | S3 store for Loki, Tempo and Langfuse data: `seaweedfs` (default) or `external` — see [Object store](#object-store) |
@@ -530,6 +531,8 @@ Kata switches in `env/<name>/global_config.yaml`, where `init` puts them (a valu
 |---|---|---|
 | `kata_containers_enabled` | `false` | Install Kata Containers (the `kata_containers` infrastructure component) with the upstream kata-deploy chart |
 | `kata_runtime` | `kata-fc` | `kata-fc` (Firecracker), `kata-qemu` or `both`: which runtimes kata-deploy sets up |
+| `kata_confidential_runtime` | `""` | Adds a confidential runtime next to `kata_runtime`: `kata-qemu-tdx` (each pod in an Intel® TDX Trust Domain) or `kata-qemu-coco-dev` (same flow in a normal VM, for testing). See [Kata & Confidential Runtime](kata-confidential-containers.md) |
+| `kata_teardown_force` | `false` | Tear Kata down even while pods still run in Kata VMs |
 | `kubernetes_registry_enabled` | `false` | Kubespray's in-cluster image registry (`kube-system`, port 5000). `config.agent-toolkit.yaml` turns it on; it only applies when Kubespray builds the cluster, so run `init agent-toolkit` before the first install |
 
 Before anything is installed, every node in the inventory is checked and prepared:
@@ -543,8 +546,15 @@ Before anything is installed, every node in the inventory is checked and prepare
 A missing prerequisite stops the install with its cause and every node's result. Nodes without
 `/dev/kvm` are left out, as long as one node has it. Kata is not supported on a BYO cluster
 (`existing_kubernetes`) or on OpenShift: the host preparation runs over SSH on the inventory nodes,
-so the install stops there. Teardown removes the kata-deploy release and the node label; the
-thin-pool unit, the containerd config entry and the `vhost_vsock` module entry stay on the nodes.
+so the install stops there. Teardown refuses while pods still run in Kata VMs (their VMs would keep
+running unmanaged; `kata_teardown_force: true` overrides), then removes the kata-deploy release and
+the node labels (`ei-kata-eligible`, `ei-tdx-eligible`); the thin-pool unit, the containerd config
+entry and the `vhost_vsock` module entry stay on the nodes.
+
+With `kata_confidential_runtime` set, nodes that pass the TDX checks are labelled
+`ei-tdx-eligible=true`, the guest pulls images itself, and containerd forwards only the two Kata
+annotations the confidential flow needs. TDX host prerequisites, limits and troubleshooting:
+[Kata & Confidential Runtime](kata-confidential-containers.md).
 
 ---
 
@@ -597,3 +607,4 @@ Example: `config.erag.yaml` sets Chatbot Toolkit options such as `ui_enabled`, `
 | Configure per-node CPU pinning (`kubernetes_cpu_policy: nri-balloons`) in depth | [NRI CPU Balloons](nri-cpu-balloons.md) |
 | Set up soft affinity for platform vs. inference workloads (`node_topology_enabled`) | [Node Topology & Workload Placement](node-topology.md) |
 | Go from a fresh clone to a running cluster using these settings | [Deployment Guide](../deployment/install-platform.md) |
+| Run pods in Kata VMs or Intel® TDX Trust Domains (`kata_containers_enabled`, `kata_confidential_runtime`) | [Kata & Confidential Runtime](kata-confidential-containers.md) |

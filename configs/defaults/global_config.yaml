@@ -67,6 +67,7 @@ keda_enabled: false                       # event-driven autoscaling (Custom Met
 velero_enabled: false                     # backup and restore; needs CSI-snapshot storage
 kata_containers_enabled: false            # microVM runtime for the Agent Sandbox (agent-toolkit)
 kata_runtime: "kata-fc"                   # kata-fc | kata-qemu | both
+kata_confidential_runtime: ""             # "" | kata-qemu-coco-dev (test, no TDX) | kata-qemu-tdx
 # Inference layer: true deploys the catalog models marked autodeploy: true in env/<name>/models.yaml.
 # Commented: an active line here overrides config.inference.yaml. Docs: https://github.com/intel/inference-toolkit/blob/main/docs/configuration/catalog.md#auto-deploy-on-install
 # llm_services_deploy_models: false

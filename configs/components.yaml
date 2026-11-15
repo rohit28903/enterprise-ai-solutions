@@ -90,9 +90,12 @@ components:
     depends_on: [kubernetes]
 
   # Prepares the nodes over SSH, so it runs with the host-level layer.
+  # teardown: role, not both: its teardown first refuses while pods still run in Kata VMs (kata-deploy's
+  # cleanup leaves those VMs behind), which has to happen before anything is deleted; the role then
+  # removes the chart and cleans the hosts itself.
   - name: kata_containers
     layer: infrastructure
-    teardown: both
+    teardown: role
     enabled: "{{ kata_containers_enabled | default(false) | bool }}"
     depends_on: [kubernetes]
 

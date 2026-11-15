@@ -26,6 +26,7 @@ Start with the table. Each row is one job and one page. The sections under it ar
 | Open Grafana and read the dashboards | [Observability](configuration/observability.md) |
 | Place platform and inference pods on different nodes | [Node topology](configuration/node-topology.md) |
 | Pin inference pods to CPU cores | [NRI CPU balloons](configuration/nri-cpu-balloons.md) |
+| Run pods in their own VM, or in an Intel® TDX Trust Domain | [Kata & Confidential Runtime](configuration/kata-confidential-containers.md) |
 | Connect my application or framework | [Integration guide](reference/integration.md) |
 | Look up a command or flag | [CLI reference](reference/cli.md) |
 | See how a request reaches a model | [Network architecture](reference/networking.md) |

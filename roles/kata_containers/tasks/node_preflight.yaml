@@ -66,6 +66,50 @@
         content: "vhost_vsock\n"
         mode: "0644"
 
+# The confidential runtimes pull images inside the guest; kata-deploy's nydus-for-kata-tee snapshotter mounts
+# each container's placeholder with mount.fuse, so FUSE must be on the host (minimal OS images lack it).
+- name: "kata_containers | {{ kata_node }} | Install FUSE for the guest-pull snapshotter"
+  when:
+    - kata_confidential_runtime | default('') | length > 0
+    - kvm_device.stat.exists or (kvm_device_retry.stat.exists | default(false))
+  become: true
+  delegate_to: "{{ kata_node }}"
+  block:
+    # Debian/Ubuntu: fuse3 provides mount.fuse; RHEL: fuse3 has only mount.fuse3, mount.fuse comes from fuse
+    - name: "kata_containers | {{ kata_node }} | Install FUSE"
+      ansible.builtin.shell: |
+        export PATH="$PATH:/usr/sbin:/sbin"
+        command -v mount.fuse >/dev/null 2>&1 && { echo present; exit 0; }
+        if command -v apt-get >/dev/null 2>&1; then
+          DEBIAN_FRONTEND=noninteractive apt-get install -y fuse3
+        elif command -v dnf >/dev/null 2>&1; then
+          dnf install -y fuse3 fuse
+        else
+          yum install -y fuse3 fuse
+        fi
+      args:
+        executable: /bin/bash
+      register: _kata_fuse_install
+      changed_when: "'present' not in _kata_fuse_install.stdout"
+
+    - name: "kata_containers | {{ kata_node }} | Check mount.fuse is available"
+      ansible.builtin.shell: |
+        export PATH="$PATH:/usr/sbin:/sbin"
+        command -v mount.fuse
+      args:
+        executable: /bin/bash
+      changed_when: false
+      failed_when: false
+      register: _kata_mount_fuse
+
+    - name: "kata_containers | {{ kata_node }} | Fail when mount.fuse is missing"
+      ansible.builtin.fail:
+        msg: >-
+          {{ kata_node }} has no mount.fuse after installing FUSE. kata-deploy's guest-pull snapshotter needs it
+          for every {{ kata_confidential_runtime }} pod (they would stay in ContainerCreating). Install the FUSE
+          package that provides mount.fuse (Debian/Ubuntu: fuse3; RHEL: fuse) and re-run the install.
+      when: _kata_mount_fuse.rc != 0
+
 - name: "kata_containers | {{ kata_node }} | Check for /dev/vhost-vsock"
   ansible.builtin.stat:
     path: /dev/vhost-vsock
@@ -237,6 +281,37 @@
   failed_when: false
   changed_when: false
 
+# The containerd config version decides the CRI plugin ID used by the annotation drop-in.
+- name: "kata_containers | {{ kata_node }} | Read containerd config version"
+  ansible.builtin.command: grep -m1 -oP '^version\s*=\s*\K[0-9]+' /etc/containerd/config.toml
+  become: true
+  delegate_to: "{{ kata_node }}"
+  register: containerd_config_version
+  failed_when: false
+  changed_when: false
+
+- name: "kata_containers | {{ kata_node }} | Check whether kvm_intel has TDX enabled"
+  ansible.builtin.slurp:
+    src: /sys/module/kvm_intel/parameters/tdx
+  register: kvm_tdx_param
+  delegate_to: "{{ kata_node }}"
+  failed_when: false
+  when: kata_confidential_runtime | default('') == 'kata-qemu-tdx'
+
+# Kata's QEMU needs the upstream KVM TDX VM type (5, Linux >= 6.16); older TDX backports report tdx=Y without it.
+- name: "kata_containers | {{ kata_node }} | Check KVM offers the TDX VM type"
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - "import fcntl, os; print(fcntl.ioctl(os.open('/dev/kvm', os.O_RDWR), 0xAE03, 235) >> 5 & 1)"
+  become: true
+  delegate_to: "{{ kata_node }}"
+  register: kvm_tdx_vm_type
+  failed_when: false
+  changed_when: false
+  when: (kvm_tdx_param.content | default('') | b64decode | trim) == 'Y'
+
 # Firecracker on AMX CPUs needs kernel >= 5.17
 - name: "kata_containers | {{ kata_node }} | Record node capabilities"
   vars:
@@ -252,7 +327,10 @@
            'amx': _amx | bool,
            'kernel': _kernel if _kernel else 'unknown',
            'fc_amx_blocked': ((_amx | bool) and (_kernel_minor | length > 0)
-                              and (_kernel_minor is version('5.17', '<'))) | bool }}) }}
+                              and (_kernel_minor is version('5.17', '<'))) | bool,
+           'containerd_config_version': containerd_config_version.stdout | default('') | trim,
+           'tdx_enabled': ((kvm_tdx_param.content | default('') | b64decode | trim) == 'Y') | bool,
+           'tdx_ok': ((kvm_tdx_vm_type.stdout | default('') | trim) == '1') | bool }}) }}
 
 - name: "kata_containers | {{ kata_node }} | Record node preflight summary"
   vars:
@@ -261,7 +339,8 @@
     _kata_node_results: >-
       {{ _kata_node_results | combine({kata_node: {'summary':
            kata_node ~ ': kernel=' ~ _r.kernel ~ ' kvm=' ~ _r.kvm_ok ~ ' vsock=' ~ _r.vsock_ok
-           ~ ' devmapper=' ~ _r.devmapper_ok ~ ' amx=' ~ _r.amx ~ ' fc_amx_blocked=' ~ _r.fc_amx_blocked}},
+           ~ ' devmapper=' ~ _r.devmapper_ok ~ ' amx=' ~ _r.amx ~ ' fc_amx_blocked=' ~ _r.fc_amx_blocked
+           ~ ' tdx=' ~ _r.tdx_ok}},
          recursive=true) }}
 
 - name: "kata_containers | {{ kata_node }} | Display node preflight result"
