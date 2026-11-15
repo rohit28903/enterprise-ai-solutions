@@ -1,0 +1,45 @@
+version = "0.1.0"
+algorithm = "sha384"
+
+[data]
+{% if _cc_kbs_address | length > 0 %}
+"aa.toml" = '''
+[token_configs]
+[token_configs.kbs]
+url = "{{ _cc_kbs_address }}"
+{% if _cc_kbs_cert | length > 0 %}
+cert = """
+{{ _cc_kbs_cert }}
+"""
+{% endif %}
+'''
+
+"cdh.toml" = '''
+socket = "unix:///run/confidential-containers/cdh.sock"
+credentials = []
+
+[kbc]
+name = "cc_kbc"
+url = "{{ _cc_kbs_address }}"
+{% if _cc_kbs_cert | length > 0 %}
+kbs_cert = """
+{{ _cc_kbs_cert }}
+"""
+{% endif %}
+
+[image]
+image_security_policy_uri = "{{ cc_image_security_policy_uri }}"
+{% if https_proxy | default('', true) | length > 0 %}
+
+# With an [image] section the CDH pulls the image itself and doesn't read the agent's proxy from the kernel command
+# line, so it gets the same proxy here (kata_containers passes https_proxy / no_proxy to the agent)
+[image.image_pull_proxy]
+https_proxy = "{{ https_proxy }}"
+no_proxy = "{{ no_proxy | default('') }}"
+{% endif %}
+'''
+
+{% endif %}
+"policy.rego" = '''
+{% include 'policy.rego.j2' %}
+'''

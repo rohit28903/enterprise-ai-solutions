@@ -1,0 +1,192 @@
+---
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# =============================================================================
+# Confidential Containers — Install the confidential-runtime contract
+# =============================================================================
+
+- name: "confidential_containers | Fail when no confidential Kata runtime is configured"
+  ansible.builtin.fail:
+    msg: >-
+      confidential_containers_enabled is set but kata_confidential_runtime is empty.
+      Set kata_containers_enabled: true and kata_confidential_runtime: kata-qemu-tdx
+      (or kata-qemu-coco-dev for testing without TDX), install kata_containers, then re-run.
+  when: kata_confidential_runtime | default('') | length == 0
+
+- name: "confidential_containers | Check the confidential RuntimeClass exists"
+  kubernetes.core.k8s_info:
+    api_version: node.k8s.io/v1
+    kind: RuntimeClass
+    name: "{{ kata_confidential_runtime }}"
+  register: _cc_rc
+  failed_when: _cc_rc.resources | length == 0
+
+- name: "confidential_containers | Check Kyverno is installed"
+  kubernetes.core.k8s_info:
+    api_version: apiextensions.k8s.io/v1
+    kind: CustomResourceDefinition
+    name: validatingpolicies.policies.kyverno.io
+  register: _cc_kyverno_crd
+
+- name: "confidential_containers | Fail when Kyverno is missing"
+  ansible.builtin.fail:
+    msg: >-
+      The confidential-runtime policy needs Kyverno (ValidatingPolicy CRD not found).
+      Set kyverno_enabled: true and install kyverno, then re-run.
+  when: _cc_kyverno_crd.resources | length == 0
+
+# Unset, empty or null all mean "no KBS" / "no pinned CA"
+- name: "confidential_containers | Normalise the KBS settings"
+  ansible.builtin.set_fact:
+    _cc_kbs_address: "{{ cc_kbs_address | default('', true) | trim }}"
+    _cc_kbs_cert: "{{ cc_kbs_cert | default('', true) | trim }}"
+
+- name: "confidential_containers | Check cc_kbs_cert"
+  when: _cc_kbs_cert | length > 0
+  block:
+    - name: "confidential_containers | Fail when cc_kbs_cert is set without an https KBS or isn't a PEM certificate"
+      ansible.builtin.fail:
+        msg: >-
+          cc_kbs_cert pins the CA of the KBS's HTTPS certificate, so cc_kbs_address (or kbs_address)
+          must be an https:// URL (it is '{{ _cc_kbs_address }}'), and cc_kbs_cert must be one PEM
+          certificate (-----BEGIN CERTIFICATE----- ... -----END CERTIFICATE-----).
+      when: >-
+        (_cc_kbs_address is not match('^https://'))
+        or (not _cc_kbs_cert.startswith('-----BEGIN CERTIFICATE-----'))
+        or (not _cc_kbs_cert.endswith('-----END CERTIFICATE-----'))
+
+    - name: "confidential_containers | Parse cc_kbs_cert"
+      ansible.builtin.command:
+        cmd: openssl x509 -noout -subject -enddate -ext basicConstraints
+        stdin: "{{ _cc_kbs_cert }}"
+      register: _cc_kbs_cert_info
+      changed_when: false
+      failed_when: false
+
+    - name: "confidential_containers | Fail when cc_kbs_cert doesn't parse"
+      ansible.builtin.fail:
+        msg: "cc_kbs_cert is not a valid X.509 certificate: {{ _cc_kbs_cert_info.stderr | default('') | trim }}"
+      when: _cc_kbs_cert_info.rc != 0
+
+    - name: "confidential_containers | Warn when cc_kbs_cert is not a CA certificate"
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: cc_kbs_cert is not a CA certificate (no CA:TRUE). Pinning a serving certificate works
+          until it is renewed; every renewal then changes the initdata digest. Pin the CA that signs it.
+      when: "'CA:TRUE' not in _cc_kbs_cert_info.stdout"
+
+# initdata: TOML -> gzip -> base64 is the cc_init_data annotation value. gzip -n
+# keeps the output byte-identical between runs, so the policy and the ConfigMap
+# stay unchanged. The sha384 digest is what an attestation verifier compares
+# against the TD's MRCONFIGID (Phase 3).
+- name: "confidential_containers | Check cc_image_security_policy_uri"
+  ansible.builtin.assert:
+    that: cc_image_security_policy_uri | default('') is match('^kbs:///[^/]+/[^/]+/[^/]+$')
+    fail_msg: >-
+      With a KBS, cc_image_security_policy_uri must be a KBS resource kbs:///<repository>/<type>/<tag> (it is
+      '{{ cc_image_security_policy_uri | default('') }}'): every TD loads its image-security policy from there before
+      it pulls an image.
+    quiet: true
+  when: _cc_kbs_address | length > 0
+
+# With a KBS the proxy goes into the initdata (cdh.toml image_pull_proxy), which is published in the ConfigMap and
+# in every confidential pod's annotation
+- name: "confidential_containers | Warn about credentials in the proxy URL"
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: https_proxy carries credentials (user:password@). With a KBS it is part of the initdata, which is
+      published in the ConfigMap {{ cc_configmap_namespace }}/{{ cc_configmap_name }} and in every confidential pod's
+      annotation, so anyone who can read those can read them. Use a proxy without credentials in the URL.
+  when:
+    - _cc_kbs_address | length > 0
+    - https_proxy | default('', true) is search('://[^/@]*@')
+
+- name: "confidential_containers | Encode initdata"
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      printf '%s' "$INITDATA" | gzip -9 -n | base64 -w0
+      echo
+      printf '%s' "$INITDATA" | sha384sum | cut -d' ' -f1
+    executable: /bin/bash
+  environment:
+    INITDATA: "{{ lookup('ansible.builtin.template', 'initdata.toml.j2') }}"
+  register: _cc_initdata
+  changed_when: false
+
+- name: "confidential_containers | Record initdata"
+  ansible.builtin.set_fact:
+    cc_initdata_b64: "{{ _cc_initdata.stdout_lines[0] }}"
+    cc_initdata_sha384: "{{ _cc_initdata.stdout_lines[1] }}"
+
+- name: "confidential_containers | Publish ConfigMap {{ cc_configmap_namespace }}/{{ cc_configmap_name }}"
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: "{{ cc_configmap_name }}"
+        namespace: "{{ cc_configmap_namespace }}"
+        labels:
+          app.kubernetes.io/managed-by: ai-solutions
+          app.kubernetes.io/part-of: confidential-containers
+      data:
+        runtimeClass: "{{ kata_confidential_runtime }}"
+        initdata: "{{ cc_initdata_b64 }}"
+        initdataDigest: "sha384:{{ cc_initdata_sha384 }}"
+        kbsAddress: "{{ _cc_kbs_address }}"
+        imageSecurityPolicyUri: "{{ cc_image_security_policy_uri if _cc_kbs_address | length > 0 else '' }}"
+        namespaceLabel: "{{ cc_namespace_label_key }}=true"
+        allowedKataAnnotations: "{{ cc_allowed_kata_annotations | join(',') }}"
+        createContainerTimeout: "{{ cc_create_container_timeout }}"
+
+# Two policies: pod CREATE rules (also generated for pod controllers), and an
+# admission-only policy for UPDATEs and kubectl debug
+- name: "confidential_containers | Apply ValidatingPolicies"
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('ansible.builtin.template', item) | from_yaml }}"
+  loop:
+    - validating-policy.yaml.j2
+    - immutability-policy.yaml.j2
+
+- name: "confidential_containers | Wait until the policies are ready"
+  kubernetes.core.k8s_info:
+    api_version: policies.kyverno.io/v1
+    kind: ValidatingPolicy
+    name: "{{ item }}"
+  loop: "{{ _cc_policy_names }}"
+  register: _cc_policy
+  until: (_cc_policy.resources[0].status.conditionStatus.ready | default(false)) | bool
+  retries: 24
+  delay: 5
+
+# The native policies are what keeps the rules enforced while Kyverno is down
+- name: "confidential_containers | Wait for the native ValidatingAdmissionPolicy bindings"
+  kubernetes.core.k8s_info:
+    api_version: admissionregistration.k8s.io/v1
+    kind: ValidatingAdmissionPolicyBinding
+    name: "vpol-{{ item }}-binding"
+  loop: "{{ _cc_policy_names }}"
+  register: _cc_vap_binding
+  until: >-
+    _cc_vap_binding.resources | length == 1
+    and 'Deny' in (_cc_vap_binding.resources[0].spec.validationActions | default([]))
+  retries: 24
+  delay: 5
+
+- name: "confidential_containers | Summary"
+  ansible.builtin.debug:
+    msg:
+      - "============================================================"
+      - "  Confidential-runtime contract published"
+      - "  RuntimeClass  : {{ kata_confidential_runtime }}"
+      - "  ConfigMap     : {{ cc_configmap_namespace }}/{{ cc_configmap_name }} (runtimeClass, initdata, initdataDigest)"
+      - "  initdata      : sha384:{{ cc_initdata_sha384[:16] }}… (agent policy denies {{ cc_agent_policy_denied | join(', ') }})"
+      - "  KBS           : {{ _cc_kbs_address if _cc_kbs_address | length > 0 else '(none — attestation not configured)' }}"
+      - "  KBS CA pinned : {{ 'yes (aa.toml cert, cdh.toml kbs_cert)' if _cc_kbs_cert | length > 0 else 'no' }}"
+      - "  Image policy  : {{ (cc_image_security_policy_uri ~ ' (a TD must attest before it pulls an image)') if _cc_kbs_address | length > 0 else '(none: no KBS)' }}"
+      - "  Policies      : ValidatingPolicy {{ _cc_policy_names | join(', ') }}, namespaces labelled {{ cc_namespace_label_key }}=true"
+      - "  Opt in        : kubectl label namespace <ns> {{ cc_namespace_label_key }}=true"
+      - "============================================================"

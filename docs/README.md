@@ -28,6 +28,7 @@ Start with the table. Each row is one job and one page. The sections under it ar
 | Pin inference pods to CPU cores | [NRI CPU balloons](configuration/nri-cpu-balloons.md) |
 | Run pods in their own VM, or in an Intel® TDX Trust Domain | [Kata & Confidential Runtime](configuration/kata-confidential-containers.md) |
 | Add admission policies (opt-in) used by platform components | [Kyverno Policy Engine](configuration/kyverno.md) |
+| Run pods in a Trust Domain with an enforced contract (initdata, ConfigMap, admission policies) | [Confidential Containers Contract](configuration/confidential-containers.md) |
 | Connect my application or framework | [Integration guide](reference/integration.md) |
 | Look up a command or flag | [CLI reference](reference/cli.md) |
 | See how a request reaches a model | [Network architecture](reference/networking.md) |

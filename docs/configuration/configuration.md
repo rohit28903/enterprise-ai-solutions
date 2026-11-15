@@ -172,6 +172,7 @@ is left as it is (or commented out).
 | `kyverno_enabled` | Kyverno policy engine (admission control), needed by `confidential_containers`. Default `false` — see [Kyverno](#kyverno) |
 | `kata_containers_enabled`, `kata_runtime` | Kata Containers microVM runtime for the Agent Toolkit sandbox. Default `false`; runtime `kata-fc` (Firecracker, default), `kata-qemu` or `both` — see [Kata Containers](#kata-containers) |
 | `kata_confidential_runtime` | A confidential runtime next to `kata_runtime`: `kata-qemu-tdx` (Intel® TDX Trust Domains) or `kata-qemu-coco-dev` (the same flow in a normal VM, for testing). Default `""` — see [Kata Containers](#kata-containers) |
+| `confidential_containers_enabled` | The contract for confidential pods: initdata, ConfigMap and admission policies; needs `kyverno_enabled`. Default `false` — see [Confidential Containers](#confidential-containers) |
 | `storage_backend` | Where persistent data lives: `local-path` (default), `nfs`, `ceph`, `netapp-trident` or `custom`. Must be shared storage for multi-node — see [Storage](#storage) |
 | `storage_custom_storageclass`, `storage_custom_rwx` | `custom` only: the StorageClass to use (required), and `false` for a class several nodes cannot share (default `true`) |
 | `object_store_backend` | S3 store for Loki, Tempo and Langfuse data: `seaweedfs` (default) or `external` — see [Object store](#object-store) |
@@ -572,6 +573,22 @@ Opt-in policy engine (the `kyverno` platform component). Components that ship ad
 
 ---
 
+## Confidential Containers
+
+Opt-in contract for running pods in confidential VMs (the `confidential_containers` platform component): initdata,
+the ConfigMap `kube-system/confidential-runtime`, and admission policies for namespaces labelled
+`confidential.intel.com/enforce=true`. Needs `kata_confidential_runtime` and `kyverno_enabled`. See
+[Confidential Containers Contract](confidential-containers.md).
+
+| Setting | Default | Description |
+|---|---|---|
+| `confidential_containers_enabled` | `false` | Publish the contract |
+| `cc_kbs_address` | `kbs_address`, else `""` | Trustee KBS URL for attestation and sealed secrets (empty: none) |
+| `cc_kbs_cert` | `""` | CA (PEM) of the KBS's HTTPS certificate, pinned into the initdata |
+| `cc_agent_policy_denied` | exec, policy swap, logs, diagnostics | Kata agent requests confidential pods refuse |
+
+---
+
 ## Version pinning
 
 Each component's version is pinned in its defaults file, `roles/<component>/defaults/main.yaml`
@@ -623,3 +640,4 @@ Example: `config.erag.yaml` sets Chatbot Toolkit options such as `ui_enabled`, `
 | Go from a fresh clone to a running cluster using these settings | [Deployment Guide](../deployment/install-platform.md) |
 | Run pods in Kata VMs or Intel® TDX Trust Domains (`kata_containers_enabled`, `kata_confidential_runtime`) | [Kata & Confidential Runtime](kata-confidential-containers.md) |
 | Add admission policies with Kyverno (`kyverno_enabled`) | [Kyverno Policy Engine](kyverno.md) |
+| Run workloads in confidential VMs with an enforced contract (`confidential_containers_enabled`) | [Confidential Containers Contract](confidential-containers.md) |
