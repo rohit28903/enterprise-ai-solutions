@@ -1,0 +1,165 @@
+---
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# End-to-end: two confidential pods.
+# - The approved one loads the image-security policy from the KBS (needs attestation), pulls its image, then fetches
+#   the probe resource through its CDH (http://127.0.0.1:8006). Logs and exec are blocked inside the TD, so the
+#   result is its exit code: 0 = released and correct, 3 = not released (after retries), 4 = wrong content.
+# - The one with a changed initdata fails attestation's policy, so the KBS refuses its image-security policy (403)
+#   and its container must never start.
+
+- name: "trustee_policy | e2e | Read the contract"
+  kubernetes.core.k8s_info:
+    kind: ConfigMap
+    name: "{{ cc_configmap_name | default('confidential-runtime') }}"
+    namespace: "{{ cc_configmap_namespace | default('kube-system') }}"
+  register: _tp_e2e_cm
+
+- name: "trustee_policy | e2e | Build the pods"
+  ansible.builtin.set_fact:
+    # 10 s early: the KBS log timestamps come from the node's clock, this one from the controller's.
+    # now() (local, naive) gives the right epoch; now(utc=true).timestamp() would be off by the UTC offset
+    _tp_e2e_start: "{{ '%Y-%m-%dT%H:%M:%SZ' | strftime(second=(now().timestamp() | int) - 10, utc=true) }}"
+    _tp_e2e_pods:
+      - {name: trustee-e2e-pos, namespace: "{{ trustee_policy_e2e_namespace }}", want: 0}
+      - {name: trustee-e2e-neg, namespace: "{{ trustee_policy_e2e_neg_namespace }}", want: 3}
+
+- name: "trustee_policy | e2e | Make the changed initdata for the negative pod"
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      { printf '%s' "$INITDATA" | base64 -d | gunzip; printf '\n# trustee_policy validate: changed initdata\n'; } | gzip -9 -n | base64 -w0
+    executable: /bin/bash
+  environment:
+    INITDATA: "{{ _tp_e2e_cm.resources[0].data.initdata }}"
+  register: _tp_e2e_neg
+  changed_when: false
+
+- name: "trustee_policy | e2e | Run the two pods"
+  block:
+    - name: "trustee_policy | e2e | Namespaces (the positive one opted in to the contract)"
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: "{{ item.ns }}"
+            labels: "{{ item.labels }}"
+      loop:
+        - ns: "{{ trustee_policy_e2e_namespace }}"
+          labels: "{{ {(cc_namespace_label_key | default('confidential.intel.com/enforce')): 'true', 'pod-security.kubernetes.io/enforce': 'restricted'} }}"
+        - ns: "{{ trustee_policy_e2e_neg_namespace }}"
+          labels: {"pod-security.kubernetes.io/enforce": "restricted"}
+      loop_control:
+        label: "{{ item.ns }}"
+
+    - name: "trustee_policy | e2e | Start the pods"
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: "{{ item.name }}"
+            namespace: "{{ item.namespace }}"
+            annotations:
+              io.katacontainers.config.hypervisor.cc_init_data: >-
+                {{ _tp_e2e_cm.resources[0].data.initdata if item.want == 0 else _tp_e2e_neg.stdout }}
+              io.katacontainers.config.runtime.create_container_timeout: "{{ _tp_e2e_cm.resources[0].data.createContainerTimeout }}"
+          spec:
+            runtimeClassName: "{{ _tp_e2e_cm.resources[0].data.runtimeClass }}"
+            restartPolicy: Never
+            automountServiceAccountToken: false
+            terminationGracePeriodSeconds: 2
+            securityContext: {runAsNonRoot: true, runAsUser: 65534, seccompProfile: {type: RuntimeDefault}}
+            containers:
+              - name: fetch
+                image: "{{ trustee_policy_e2e_image }}"
+                imagePullPolicy: Always
+                command:
+                  - sh
+                  - -c
+                  - >-
+                    ok=0; for i in 1 2 3 4 5 6; do
+                    wget -q -T 20 -O /tmp/r http://127.0.0.1:8006/cdh/resource/{{ trustee_policy_probe_path }} && { ok=1; break; };
+                    sleep 5; done; [ $ok = 1 ] || exit 3; grep -qx '{{ trustee_policy_probe_value }}' /tmp/r || exit 4
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities: {drop: [ALL]}
+                resources: {limits: {cpu: "1", memory: 256Mi}}
+      loop: "{{ _tp_e2e_pods }}"
+      loop_control:
+        label: "{{ item.namespace }}/{{ item.name }}"
+
+    - name: "trustee_policy | e2e | Wait for the approved pod to finish"
+      kubernetes.core.k8s_info:
+        kind: Pod
+        name: "{{ _tp_e2e_pods[0].name }}"
+        namespace: "{{ _tp_e2e_pods[0].namespace }}"
+      register: _tp_e2e_pos
+      until: (_tp_e2e_pos.resources | first | default({})).status.phase | default('') in ['Succeeded', 'Failed']
+      retries: 60
+      delay: 5
+
+    # A refused pull ends the container as terminated / StartError (restartPolicy Never); wait for exactly that
+    - name: "trustee_policy | e2e | Wait for the pod with the changed initdata to fail its start"
+      kubernetes.core.k8s_info:
+        kind: Pod
+        name: "{{ _tp_e2e_pods[1].name }}"
+        namespace: "{{ _tp_e2e_pods[1].namespace }}"
+      register: _tp_e2e_neg_pod
+      until: >-
+        (((_tp_e2e_neg_pod.resources | first | default({})).status | default({})).containerStatuses | default([{}])
+         | first).state.terminated is defined
+      retries: 24
+      delay: 5
+      failed_when: false
+
+    # Both answers tied to the pod that asked (the KBS logs the client address)
+    - name: "trustee_policy | e2e | Count the KBS's answers for the image-security policy, per pod"
+      vars:
+        _path: "{{ (_tp_e2e_cm.resources[0].data.imageSecurityPolicyUri | default('')) | regex_replace('^kbs:///', '') }}"
+        _pos_ip: "{{ (_tp_e2e_pos.resources | first).status.podIP | default('none') }}"
+        _neg_ip: "{{ (_tp_e2e_neg_pod.resources | first).status.podIP | default('none') }}"
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail;
+          l=$(kubectl -n {{ trustee_namespace }} logs deploy/{{ trustee_release_name }}-kbs --since-time={{ _tp_e2e_start }});
+          echo "released=$(printf '%s\n' "$l" | grep -cF '{{ _pos_ip }} "GET /kbs/v0/resource/{{ _path }} HTTP/1.1" 200')
+          refused=$(printf '%s\n' "$l" | grep -cF '{{ _neg_ip }} "GET /kbs/v0/resource/{{ _path }} HTTP/1.1" 403')"
+        executable: /bin/bash
+      register: _tp_e2e_kbs
+      failed_when: false
+      changed_when: false
+
+    - name: "trustee_policy | e2e | Assert"
+      vars:
+        _pos_code: "{{ ((_tp_e2e_pos.resources | first).status.containerStatuses | first).state.terminated.exitCode | default('none') }}"
+        _neg_state: "{{ ((_tp_e2e_neg_pod.resources | first).status.containerStatuses | default([{}]) | first).state | default({}) }}"
+        # a refused image pull ends as terminated/StartError without ever running (startedAt 1970); anything else
+        # (running, Error, Completed, still waiting) fails the check
+        _neg_started: "{{ (_neg_state.terminated | default({})).reason | default('') != 'StartError' }}"
+      ansible.builtin.assert:
+        that:
+          - _pos_code | string == '0'
+          - _tp_e2e_kbs.stdout is search('released=[1-9]')
+          - _tp_e2e_kbs.stdout is search('refused=[1-9]')
+          - not (_neg_started | bool)
+        fail_msg: >-
+          End-to-end failed: the approved pod exited {{ _pos_code }} (want 0: image policy and probe released); the pod
+          with a changed initdata {{ 'started its container' if _neg_started | bool else 'did not start (right)' }}
+          (want: StartError, never ran; state {{ _neg_state | to_json }}); KBS answers for the image-security policy,
+          released to the approved pod / refused to the changed one: {{ _tp_e2e_kbs.stdout | replace('\n', ', ') }}
+          (want both > 0).
+        success_msg: >-
+          End-to-end: the approved TD loaded the image-security policy and got the probe; the TD with a changed initdata
+          was refused the policy by the KBS and never started its container
+  always:
+    - name: "trustee_policy | e2e | Clean up"
+      kubernetes.core.k8s:
+        state: absent
+        kind: Namespace
+        name: "{{ item }}"
+        wait: false
+      loop: ["{{ trustee_policy_e2e_namespace }}", "{{ trustee_policy_e2e_neg_namespace }}"]

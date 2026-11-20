@@ -1,0 +1,83 @@
+---
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# =============================================================================
+# Trustee Policy Role Defaults
+# =============================================================================
+# Loads the attestation and resource policies into the in-cluster Trustee
+# (trustee component), built from the confidential-runtime contract: only a TD
+# that presents an approved initdata digest gets the sandbox resources. Runs
+# after confidential_containers (it needs the published initdata digest); re-run
+# it whenever the initdata changes (new agent policy, KBS, CA).
+# For an external KBS these policies are the KBS owner's job: the templates are
+# in this role (docs/configuration/trustee.md).
+
+# Resource repository the sandbox secrets live under (kbs:///<repo>/<type>/<tag>)
+trustee_policy_repo: "agtlk"
+
+# Approved initdata digests besides the contract's own ("sha384:<hex>"), e.g.
+# per-template initdata from Kata genpolicy
+trustee_policy_extra_digests: []
+
+# Extra Rego rules for the resource policy (e.g. another product's resources).
+# Each item defines `extra_allow if { ... }`; it only applies OUTSIDE the
+# trustee_policy_repo/ resources, so it can't widen access to the sandbox ones.
+trustee_policy_extra_rules: []
+
+# DEVELOPMENT ONLY: accept the sample attester (no TEE) for the sandbox
+# resources, so coco-dev pods can fetch them. With it on, anyone who copies the
+# approved initdata (it is not secret) can read those resources. Refused while
+# a TDX-capable node exists, unless trustee_allow_sample_force.
+trustee_allow_sample: false
+trustee_allow_sample_force: false
+
+# Intel's TCB check for TDX. By default a TDX platform passes the hardware check only when Intel rates it
+# "UpToDate" (Trustee's default). For a platform whose BIOS / microcode / TDX module lags behind Intel's latest
+# TCB recovery ("OutOfDate"), set a minimum TCB date (YYYY-MM-DD): an OutOfDate platform whose TCB date is not
+# older is then trusted too. All other checks stay. TCB dates (tcbDate):
+# https://api.trustedservices.intel.com/tdx/certification/v4/tcbevaluationdatanumbers
+trustee_tdx_min_tcb_date: ""
+
+# TDX reference values in Trustee's RVPS: what Kata's TDs must measure (firmware mr_td, kernel rtmr_1, command
+# line rtmr_2, CPU features xfam, two boot events). Without them no TDX TD passes Trustee's TDX rules.
+#   auto: install starts a short-lived reference TD on a TDX node, computes the values from the firmware, kernel
+#         and command line its QEMU uses, and registers them (nothing on a cluster without TDX nodes)
+#   none: leave RVPS alone (e.g. an external KBS whose owner registers them)
+trustee_reference_values: auto
+# The TD's CPU-feature mask. It can't be computed from files (QEMU derives it from the CPU): e71a060000000000 is
+# what Kata 4.2.0 TDs report on Intel Xeon 6 (6900P). Add the value for other CPU generations.
+trustee_tdx_xfam: ["e71a060000000000"]
+# RVPS drops a reference value 12 months after it was registered. Install re-registers when the values change or
+# the last registration is older than refresh_days; validate warns after warn_days and fails after 365.
+trustee_reference_values_refresh_days: 180
+trustee_reference_values_warn_days: 300
+trustee_reference_values_namespace: "trustee-reference-values"
+
+# The image-security policy (containers-policy.json format) a TD running the contract loads from the KBS once,
+# before its first image pull, stored at the contract's imageSecurityPolicyUri (confidential_containers'
+# cc_image_security_policy_uri). Loading it needs a successful attestation, so in normal operation a TD that fails
+# attestation starts no container (not a control against the host, which supplies the initdata). Its content
+# decides which images may run. Default: every image (the attestation gate only). Signature rules:
+# docs/configuration/trustee.md.
+trustee_policy_image_security_policy:
+  default:
+    - type: insecureAcceptAnything
+  transports: {}
+
+# A probe resource validate can fetch: <repo>/validate/probe (not secret)
+trustee_policy_probe_path: "{{ trustee_policy_repo }}/validate/probe"
+trustee_policy_probe_value: "trustee-policy-probe"
+
+# Where the uploaded state is recorded (with the UID of the KBS data volume, so
+# a lost or replaced volume forces a re-upload). Trustee 0.23.0 can read back
+# the resource policy (GET /kbs/v0/resource-policy) but not the attestation
+# policy, so the state is what install and validate compare.
+trustee_policy_state_configmap: "trustee-policy-state"
+
+# validate: also run a confidential pod that fetches the probe resource, and
+# one with a changed initdata that must be refused. Costs TD key slots and
+# ~2.3 GiB per TD while they run.
+trustee_policy_validate_e2e: false
+trustee_policy_e2e_namespace: "trustee-policy-e2e"           # opted in to the contract
+trustee_policy_e2e_neg_namespace: "trustee-policy-e2e-neg"   # not opted in (the contract would refuse the changed initdata)
+trustee_policy_e2e_image: "docker.io/library/busybox:1.37"

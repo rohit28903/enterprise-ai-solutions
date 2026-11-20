@@ -157,12 +157,31 @@ components:
     enabled: "{{ kyverno_enabled | default(false) | bool }}"
     depends_on: []
 
+  # Trustee (KBS + attestation service), opt in. Declared before confidential_containers,
+  # which pins its URL and CA into the initdata (checked at runtime). No depends_on between
+  # the two: `teardown trustee` must not remove the contract. teardown: role: the data PVCs and
+  # the CA are kept unless trustee_teardown_delete_data (a reinstall then keeps the initdata digest).
+  - name: trustee
+    layer: platform
+    teardown: role
+    enabled: "{{ trustee_enabled | default(false) | bool }}"
+    depends_on: [cert_manager]
+
   # Confidential-runtime contract: initdata, ConfigMap and Kyverno policy.
   # Needs kata_containers (infrastructure) with kata_confidential_runtime set.
   - name: confidential_containers
     layer: platform
     enabled: "{{ confidential_containers_enabled | default(false) | bool }}"
     depends_on: [kyverno]
+
+  # The attestation and resource policies for the in-cluster Trustee, built from the
+  # contract's initdata digest (so after confidential_containers). Same switch as trustee.
+  # teardown: role: the KBS is set to deny-all first, so nothing is released after the teardown.
+  - name: trustee_policy
+    layer: platform
+    teardown: role
+    enabled: "{{ trustee_enabled | default(false) | bool }}"
+    depends_on: [confidential_containers]
 
   # Skipped on OpenShift: the mesh is Service Mesh 3 (Sail operator), which owns
   # the Istio CRDs and control plane.

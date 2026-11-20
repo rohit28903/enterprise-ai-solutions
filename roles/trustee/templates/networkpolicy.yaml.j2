@@ -1,0 +1,54 @@
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# The attestation service and the RVPS are internal to Trustee and check no callers: anyone who reaches them could
+# set the attestation policy or register / delete reference values. Only the KBS (and, for the RVPS, the AS) may
+# connect. The KBS itself stays reachable: TDs in any namespace attest to it, and its admin API needs the token.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ trustee_release_name }}-as-from-kbs
+  namespace: {{ trustee_namespace }}
+  labels:
+    app.kubernetes.io/managed-by: ai-solutions
+    app.kubernetes.io/part-of: trustee
+spec:
+  podSelector:
+    matchLabels:
+      app: attestation-service
+      app.kubernetes.io/instance: {{ trustee_release_name }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: kbs
+              app.kubernetes.io/instance: {{ trustee_release_name }}
+      ports:
+        - {protocol: TCP, port: 50004}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ trustee_release_name }}-rvps-from-kbs-as
+  namespace: {{ trustee_namespace }}
+  labels:
+    app.kubernetes.io/managed-by: ai-solutions
+    app.kubernetes.io/part-of: trustee
+spec:
+  podSelector:
+    matchLabels:
+      app: reference-value-provider-service
+      app.kubernetes.io/instance: {{ trustee_release_name }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: kbs
+              app.kubernetes.io/instance: {{ trustee_release_name }}
+        - podSelector:
+            matchLabels:
+              app: attestation-service
+              app.kubernetes.io/instance: {{ trustee_release_name }}
+      ports:
+        - {protocol: TCP, port: 50003}

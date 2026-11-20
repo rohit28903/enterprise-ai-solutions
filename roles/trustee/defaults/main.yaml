@@ -1,0 +1,67 @@
+---
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# =============================================================================
+# Trustee Role Defaults
+# =============================================================================
+# Trustee (confidential-containers/trustee) is the key broker (KBS) plus the
+# attestation service that checks a TD's evidence. With it, a confidential pod
+# gets secrets only after it proved it runs the approved initdata in a TEE.
+# Off by default (trustee_enabled).
+#
+# In-cluster Trustee is for development and demos: its data lives on a node's
+# disk and its admin token is a cluster Secret, so the cluster admin controls
+# it. In production run the KBS outside the cluster and set kbs_address +
+# cc_kbs_cert instead (docs/configuration/trustee.md).
+
+trustee_version: "0.23.0"
+# The Helm chart isn't published to a registry: it comes from the release's
+# source tree, cloned at the tag and checked against this commit.
+trustee_repo: "https://github.com/confidential-containers/trustee"
+trustee_commit: "564a3ba51eaedd4734e88e1883a905dd780ee45b"   # tag v0.23.0
+trustee_src_dir: "{{ (env_dir | default(playbook_dir + '/../env/local')) ~ '/cache/trustee-' ~ trustee_version }}"
+
+trustee_namespace: "trustee"
+trustee_release_name: "trustee"
+trustee_wait_timeout: "300s"
+
+# Images, pinned by digest (the chart's busybox init containers are not configurable)
+trustee_images:
+  kbs:  {repository: "ghcr.io/confidential-containers/key-broker-service", tag: "v0.23.0@sha256:54d1f564452c57e22f3cb3325931601ac8fc8b55d54b671263d0ba1fb0a3b3cd"}
+  as:   {repository: "ghcr.io/confidential-containers/attestation-service", tag: "v0.23.0@sha256:3a656ce005fffbe702ab2d857845f46bacda4fa0024d3911dad93b66db864900"}
+  rvps: {repository: "ghcr.io/confidential-containers/reference-value-provider-service", tag: "v0.23.0@sha256:76e6398accf8c696233678c8ac3496b69367081c7574159e97ba7fc82b9d4a21"}
+
+# validate's probe pod: kbs-client built from the same Trustee commit
+trustee_kbs_client_image: "ghcr.io/confidential-containers/staged-images/kbs-client-image@sha256:464c937c88e5c2c4284a1445b0ee3a51ac517bb0697a897fc8c846ab60ce2974"
+
+# Persistent data (KBS resources and policies, AS policies, RVPS values): one PVC each
+trustee_storage_class: ""           # "" = the cluster's default StorageClass
+trustee_storage_size: "1Gi"
+
+# HTTPS. Empty trustee_tls_secret: cert-manager issues a long-lived CA and a
+# serving certificate signed by it. The CA (not the serving certificate) is
+# what confidential_containers pins into the initdata, so certificate renewals
+# don't change the initdata digest. A new CA does: re-run the trustee_policy
+# component afterwards.
+trustee_tls_secret: ""              # an existing kubernetes.io/tls Secret in trustee_namespace (its ca.crt is pinned)
+trustee_ca_secret: "trustee-kbs-ca"
+trustee_ca_duration: "87600h"       # 10 years
+trustee_cert_secret: "trustee-kbs-tls"
+trustee_cert_duration: "8760h"      # 1 year; KBS doesn't reload it: restart the KBS after a renewal
+trustee_cert_renew_before: "720h"
+
+# The KBS URL every TD uses (kbs_address defaults to it while trustee_enabled)
+trustee_kbs_service: "{{ trustee_release_name }}-kbs"
+trustee_kbs_url: "https://{{ trustee_kbs_service }}.{{ trustee_namespace }}.svc.cluster.local:8080"
+
+# info: debug prints full request bodies, including every TD's initdata
+trustee_log_level: "info"
+# Intel PCS collateral the attestation service fetches to verify Intel TDX/SGX quotes (TCB info, QE identity,
+# revocation lists). Development only: a platform with pre-production CPUs is known only to Intel's sandbox PCS,
+# https://sbx.api.trustedservices.intel.com/sgx/certification/v4/ (its quotes are never production evidence).
+trustee_dcap_collateral_service: "https://api.trustedservices.intel.com/sgx/certification/v4/"
+
+# teardown: also delete the PVCs (KBS secrets, policies) and the CA. Kept by
+# default: a reinstall then serves the same data, and the pinned CA (and so the
+# initdata digest) stays the same.
+trustee_teardown_delete_data: false

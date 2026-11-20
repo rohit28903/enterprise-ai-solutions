@@ -173,6 +173,7 @@ is left as it is (or commented out).
 | `kata_containers_enabled`, `kata_runtime` | Kata Containers microVM runtime for the Agent Toolkit sandbox. Default `false`; runtime `kata-fc` (Firecracker, default), `kata-qemu` or `both` — see [Kata Containers](#kata-containers) |
 | `kata_confidential_runtime` | A confidential runtime next to `kata_runtime`: `kata-qemu-tdx` (Intel® TDX Trust Domains) or `kata-qemu-coco-dev` (the same flow in a normal VM, for testing). Default `""` — see [Kata Containers](#kata-containers) |
 | `confidential_containers_enabled` | The contract for confidential pods: initdata, ConfigMap and admission policies; needs `kyverno_enabled`. Default `false` — see [Confidential Containers](#confidential-containers) |
+| `trustee_enabled` | In-cluster Trustee KBS and its policies, development only. Default `false` — see [Trustee Attestation](#trustee-attestation) |
 | `storage_backend` | Where persistent data lives: `local-path` (default), `nfs`, `ceph`, `netapp-trident` or `custom`. Must be shared storage for multi-node — see [Storage](#storage) |
 | `storage_custom_storageclass`, `storage_custom_rwx` | `custom` only: the StorageClass to use (required), and `false` for a class several nodes cannot share (default `true`) |
 | `object_store_backend` | S3 store for Loki, Tempo and Langfuse data: `seaweedfs` (default) or `external` — see [Object store](#object-store) |
@@ -589,6 +590,22 @@ the ConfigMap `kube-system/confidential-runtime`, and admission policies for nam
 
 ---
 
+## Trustee Attestation
+
+Opt-in in-cluster Trustee KBS (`trustee`) and its policies (`trustee_policy`): confidential pods get secrets only
+when their TD presents the approved initdata. **Development only in-cluster**; in production point
+`kbs_address` / `cc_kbs_cert` at an external KBS. See [Trustee Attestation (KBS)](trustee.md).
+
+| Setting | Default | Description |
+|---|---|---|
+| `trustee_enabled` | `false` | Install Trustee and its policies |
+| `trustee_allow_sample` | `false` | Development only: accept clients without a TEE (coco-dev) |
+| `trustee_reference_values` | `auto` | Compute the TDX reference values from a reference TD and register them in Trustee's RVPS (`none`: managed elsewhere) |
+| `trustee_tdx_min_tcb_date` | `""` | Also trust TDX platforms Intel rates `OutOfDate` whose TCB date is not older (`YYYY-MM-DD`); an exception for a BIOS that lags behind |
+| `trustee_policy_extra_digests` | `[]` | More approved initdata digests |
+
+---
+
 ## Version pinning
 
 Each component's version is pinned in its defaults file, `roles/<component>/defaults/main.yaml`
@@ -641,3 +658,4 @@ Example: `config.erag.yaml` sets Chatbot Toolkit options such as `ui_enabled`, `
 | Run pods in Kata VMs or Intel® TDX Trust Domains (`kata_containers_enabled`, `kata_confidential_runtime`) | [Kata & Confidential Runtime](kata-confidential-containers.md) |
 | Add admission policies with Kyverno (`kyverno_enabled`) | [Kyverno Policy Engine](kyverno.md) |
 | Run workloads in confidential VMs with an enforced contract (`confidential_containers_enabled`) | [Confidential Containers Contract](confidential-containers.md) |
+| Release secrets only to attested Trust Domains (`trustee_enabled`) | [Trustee Attestation (KBS)](trustee.md) |

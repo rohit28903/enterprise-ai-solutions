@@ -24,8 +24,36 @@
     fail_msg: "ConfigMap {{ cc_configmap_namespace }}/{{ cc_configmap_name }} is missing or incomplete. Run: toolkit_manager.sh install confidential_containers"
     success_msg: "ConfigMap present (runtimeClass {{ _data.runtimeClass | default('') }}, initdata {{ _data.initdataDigest | default('') }})"
 
+# The CA the initdata must pin: cc_kbs_cert, or the in-cluster Trustee's current CA when the contract points at it
+# (then a Trustee reinstall with a new CA is caught here, not only by failing TDs)
+- name: "confidential_containers | validate | Resolve the CA the initdata must pin"
+  vars:
+    _url: "{{ (_cc_cm.resources | first).data.kbsAddress | default('') }}"
+    _trustee_url: >-
+      {{ 'https://' ~ (trustee_release_name | default('trustee')) ~ '-kbs.' ~ (trustee_namespace | default('trustee'))
+         ~ '.svc.cluster.local:8080' }}
+  block:
+    - name: "confidential_containers | validate | Read the in-cluster Trustee CA"
+      when:
+        - (cc_kbs_cert | default('', true) | trim) | length == 0
+        - trustee_enabled | default(false) | bool
+        - _url == _trustee_url
+      kubernetes.core.k8s_info:
+        kind: Secret
+        name: "{{ trustee_tls_secret | default('', true) | trim or (trustee_cert_secret | default('trustee-kbs-tls')) }}"
+        namespace: "{{ trustee_namespace | default('trustee') }}"
+      register: _cc_v_trustee_tls
+      no_log: true   # holds tls.key
+
+    - name: "confidential_containers | validate | Record the expected CA"
+      ansible.builtin.set_fact:
+        _cc_v_url: "{{ _url }}"
+        _cc_v_pem: >-
+          {{ (cc_kbs_cert | default('', true) | trim) if (cc_kbs_cert | default('', true) | trim) | length > 0
+             else (((_cc_v_trustee_tls.resources | default([]) | first | default({})).data | default({}))['ca.crt'] | default('') | b64decode | trim) }}
+
 - name: "confidential_containers | validate | Check the pinned KBS CA is in the initdata"
-  when: (cc_kbs_cert | default('', true) | trim) | length > 0
+  when: _cc_v_pem | length > 0
   block:
     - name: "confidential_containers | validate | Decode the published initdata"
       ansible.builtin.shell:
@@ -42,22 +70,23 @@
       # Each expected block starts at its url line, so the aa.toml check can't match inside cdh.toml's kbs_cert
       vars:
         _aa_expected: |-
-          url = "{{ cc_kbs_address | default('', true) | trim }}"
+          url = "{{ _cc_v_url }}"
           cert = """
-          {{ cc_kbs_cert | trim }}
+          {{ _cc_v_pem }}
           """
         _cdh_expected: |-
-          url = "{{ cc_kbs_address | default('', true) | trim }}"
+          url = "{{ _cc_v_url }}"
           kbs_cert = """
-          {{ cc_kbs_cert | trim }}
+          {{ _cc_v_pem }}
           """
       ansible.builtin.assert:
         that:
           - _aa_expected in _cc_initdata_plain.stdout
           - _cdh_expected in _cc_initdata_plain.stdout
         fail_msg: >-
-          The published initdata doesn't carry cc_kbs_cert in aa.toml (cert) and cdh.toml (kbs_cert): TDs would
-          not pin the KBS's CA. Re-run: toolkit_manager.sh install confidential_containers
+          The published initdata doesn't pin the KBS's current CA ({{ 'cc_kbs_cert' if (cc_kbs_cert | default('', true) | trim) | length > 0
+          else 'the in-cluster Trustee CA' }}) in aa.toml (cert) and cdh.toml (kbs_cert): TDs would fail TLS to the KBS.
+          Re-run: toolkit_manager.sh install confidential_containers (then trustee_policy, if used)
         success_msg: "KBS CA pinned in aa.toml and cdh.toml"
 
 # With a KBS, every TD must load its image-security policy from the KBS before pulling (attestation at start)

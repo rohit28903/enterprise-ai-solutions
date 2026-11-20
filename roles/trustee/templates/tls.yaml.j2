@@ -1,0 +1,63 @@
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# cert-manager objects for the KBS's HTTPS: a self-signed root issues a
+# long-lived CA ({{ trustee_ca_secret }}); the CA issues the serving
+# certificate ({{ trustee_cert_secret }}). TDs pin the CA (initdata), not the
+# serving certificate, so renewals don't change the initdata digest.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ trustee_release_name }}-selfsigned
+  namespace: {{ trustee_namespace }}
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ trustee_ca_secret }}
+  namespace: {{ trustee_namespace }}
+spec:
+  isCA: true
+  commonName: "{{ trustee_release_name }} KBS CA"
+  secretName: {{ trustee_ca_secret }}
+  duration: {{ trustee_ca_duration }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    # Keep the CA key on renewal: the pinned CA certificate then stays valid for the same key
+    rotationPolicy: Never
+  issuerRef:
+    name: {{ trustee_release_name }}-selfsigned
+    kind: Issuer
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ trustee_release_name }}-ca
+  namespace: {{ trustee_namespace }}
+spec:
+  ca:
+    secretName: {{ trustee_ca_secret }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ trustee_cert_secret }}
+  namespace: {{ trustee_namespace }}
+spec:
+  secretName: {{ trustee_cert_secret }}
+  duration: {{ trustee_cert_duration }}
+  renewBefore: {{ trustee_cert_renew_before }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  usages: ["server auth", "digital signature", "key encipherment"]
+  dnsNames:
+    - {{ trustee_kbs_service }}
+    - {{ trustee_kbs_service }}.{{ trustee_namespace }}
+    - {{ trustee_kbs_service }}.{{ trustee_namespace }}.svc
+    - {{ trustee_kbs_service }}.{{ trustee_namespace }}.svc.cluster.local
+  issuerRef:
+    name: {{ trustee_release_name }}-ca
+    kind: Issuer

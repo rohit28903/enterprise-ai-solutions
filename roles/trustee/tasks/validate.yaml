@@ -1,0 +1,194 @@
+---
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# =============================================================================
+# Trustee — Validate
+# =============================================================================
+# Checks the services, the certificate chain the TDs pin, and, from a probe pod
+# inside the cluster, that the KBS answers over HTTPS only with that CA and
+# that its admin API needs the admin token. It changes nothing in the KBS.
+
+- name: "trustee | validate | Resolve the TLS secret"
+  ansible.builtin.set_fact:
+    _trustee_tls_secret: "{{ trustee_tls_secret | default('', true) | trim or trustee_cert_secret }}"
+
+- name: "trustee | validate | Check the Trustee services are ready"
+  ansible.builtin.command: >-
+    kubectl -n {{ trustee_namespace }} rollout status deployment/{{ trustee_release_name }}-{{ item }} --timeout=60s
+  loop: [as, rvps, kbs]
+  changed_when: false
+
+- name: "trustee | validate | Read the TLS secret"
+  kubernetes.core.k8s_info:
+    kind: Secret
+    name: "{{ _trustee_tls_secret }}"
+    namespace: "{{ trustee_namespace }}"
+  register: _trustee_tls
+  failed_when: _trustee_tls.resources | length == 0
+  no_log: true   # holds tls.key
+
+- name: "trustee | validate | Check the KBS serves the current certificate"
+  ansible.builtin.include_tasks: served_cert.yaml
+
+- name: "trustee | validate | Assert the KBS serves the current certificate"
+  ansible.builtin.assert:
+    that: not (_trustee_served.stale | bool)
+    fail_msg: >-
+      The KBS was started before its certificate in {{ _trustee_tls_secret }} was issued, so it still serves the
+      previous one (the KBS reads it only at start). Re-run: toolkit_manager.sh install trustee
+      (or: kubectl -n {{ trustee_namespace }} rollout restart deployment/{{ trustee_release_name }}-kbs)
+    success_msg: "KBS serves the current certificate (valid until {{ _trustee_served.notafter }})"
+
+- name: "trustee | validate | Warn when the certificate expires soon"
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: the KBS certificate expires in {{ _trustee_served.days_left }} days ({{ _trustee_served.notafter }}).
+      cert-manager renews it {{ trustee_cert_renew_before }} before; re-run install trustee afterwards to load it.
+  when: _trustee_served.days_left | int < 30
+
+- name: "trustee | validate | Verify the serving certificate against the pinned CA"
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+      printf '%s' "$CA" | base64 -d > "$d/ca.crt"
+      printf '%s' "$CRT" | base64 -d > "$d/tls.crt"
+      openssl verify -CAfile "$d/ca.crt" "$d/tls.crt"
+      openssl x509 -in "$d/tls.crt" -noout -ext subjectAltName | grep -q "{{ trustee_kbs_service }}.{{ trustee_namespace }}.svc.cluster.local"
+    executable: /bin/bash
+  environment:
+    CA: "{{ _trustee_tls.resources[0].data['ca.crt'] }}"
+    CRT: "{{ _trustee_tls.resources[0].data['tls.crt'] }}"
+  register: _trustee_chain
+  changed_when: false
+  failed_when: false
+
+- name: "trustee | validate | Assert the certificate chain"
+  ansible.builtin.assert:
+    that: _trustee_chain.rc == 0
+    fail_msg: >-
+      The KBS serving certificate ({{ _trustee_tls_secret }} tls.crt) isn't signed by its ca.crt, or doesn't name
+      {{ trustee_kbs_service }}.{{ trustee_namespace }}.svc.cluster.local: TDs pinning the CA would fail.
+      {{ _trustee_chain.stdout | default('') }} {{ _trustee_chain.stderr | default('') }}
+    success_msg: "KBS certificate signed by the pinned CA, names {{ trustee_kbs_url }}"
+
+# A probe pod with kbs-client (no TEE: it uses the sample attester). It only reads:
+#   1. attest over HTTPS with the pinned CA                -> a token
+#   2. attest over HTTPS without it (system trust only)    -> TLS refused
+#   3. admin API with the admin token                      -> allowed
+#   4. admin API without a token                           -> refused
+#   5. / 6. a TCP connection to the AS / the RVPS          -> blocked (the probe pod isn't the KBS)
+- name: "trustee | validate | Probe the KBS from inside the cluster"
+  vars:
+    _probe: "{{ trustee_release_name }}-validate-probe"
+  block:
+    - name: "trustee | validate | Start the probe pod"
+      kubernetes.core.k8s:
+        state: present
+        wait: true
+        wait_condition:
+          type: Ready
+          status: "True"
+        wait_timeout: 180
+        definition:
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: "{{ _probe }}"
+            namespace: "{{ trustee_namespace }}"
+            labels:
+              app.kubernetes.io/managed-by: ai-solutions
+              app.kubernetes.io/part-of: trustee
+          spec:
+            restartPolicy: Never
+            automountServiceAccountToken: false
+            terminationGracePeriodSeconds: 1
+            containers:
+              - name: probe
+                image: "{{ trustee_kbs_client_image }}"
+                imagePullPolicy: IfNotPresent
+                command: ["sleep", "600"]
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities: {drop: [ALL]}
+                  seccompProfile: {type: RuntimeDefault}
+                volumeMounts:
+                  - {name: ca, mountPath: /ca, readOnly: true}
+                  - {name: admin, mountPath: /admin, readOnly: true}
+            volumes:
+              - name: ca
+                secret:
+                  secretName: "{{ _trustee_tls_secret }}"
+                  items: [{key: ca.crt, path: ca.crt}]
+              - name: admin
+                secret:
+                  secretName: "{{ trustee_release_name }}-bootstrap-user-keys"
+                  items: [{key: KBS_ADMIN_TOKEN, path: token}]
+
+    - name: "trustee | validate | Run the probes"
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - -n
+          - "{{ trustee_namespace }}"
+          - exec
+          - "{{ _probe }}"
+          - --
+          - sh
+          - -c
+          - |
+            U={{ trustee_kbs_url }}
+            cd /tmp; export HOME=/tmp
+            t=$(kbs-client --url "$U" --cert-file /ca/ca.crt attest 2>/dev/null | tail -1)
+            [ "$(echo "$t" | tr -cd . | wc -c)" = 2 ] && echo PROBE1=token || echo PROBE1=fail
+            kbs-client --url "$U" attest >/tmp/o 2>&1 && echo PROBE2=accepted || { grep -qiE "certificate|tls|ssl" /tmp/o && echo PROBE2=tls-refused || echo "PROBE2=other: $(tail -1 /tmp/o)"; }
+            # past admin auth = success, or the RVPS answering (an unknown id gives errors/RvpsError)
+            if kbs-client --url "$U" --cert-file /ca/ca.crt config --admin-token-file /admin/token get-reference-value --id agtlk-validate >/tmp/o 2>&1 \
+               || grep -q "errors/RvpsError" /tmp/o; then
+              echo PROBE3=allowed
+            else
+              echo "PROBE3=failed: $(tail -1 /tmp/o)"
+            fi
+            # without a token: refused by admin authentication specifically
+            kbs-client --url "$U" --cert-file /ca/ca.crt config get-reference-value --id agtlk-validate >/tmp/o 2>&1
+            grep -q "errors/AdminAuth" /tmp/o && echo PROBE4=refused || echo "PROBE4=other: $(tail -1 /tmp/o)"
+            # the AS and the RVPS accept only Trustee's own services (NetworkPolicy): a dropped connection times out
+            # (rc 124); any other failure (name, tool) is an error, not proof of the block
+            for s in as:50004:5 rvps:50003:6; do
+              n=${s%%:*}; r=${s#*:}; p=${r%%:*}; i=${r#*:}
+              timeout 5 bash -c "exec 3<>/dev/tcp/{{ trustee_release_name }}-$n.{{ trustee_namespace }}.svc/$p" 2>/tmp/e; rc=$?
+              case $rc in
+                0) echo "PROBE$i=reachable" ;;
+                124) echo "PROBE$i=blocked" ;;
+                *) echo "PROBE$i=error rc=$rc: $(tail -1 /tmp/e)" ;;
+              esac
+            done
+      register: _trustee_probe
+      changed_when: false
+
+    - name: "trustee | validate | Assert the probes"
+      ansible.builtin.assert:
+        that:
+          - "'PROBE1=token' in _trustee_probe.stdout"
+          - "'PROBE2=tls-refused' in _trustee_probe.stdout"
+          - "'PROBE3=allowed' in _trustee_probe.stdout"
+          - "'PROBE4=refused' in _trustee_probe.stdout"
+          - "'PROBE5=blocked' in _trustee_probe.stdout"
+          - "'PROBE6=blocked' in _trustee_probe.stdout"
+        fail_msg: |-
+          KBS probe failed. Expected: 1 token with the pinned CA, 2 TLS refused without it, 3 admin allowed with the
+          token, 4 admin refused without it, 5 and 6 the AS and the RVPS not reachable from a pod that isn't the KBS
+          (NetworkPolicies {{ trustee_release_name }}-as-from-kbs / -rvps-from-kbs-as; a CNI that doesn't enforce
+          NetworkPolicy leaves them open). Got:
+          {{ _trustee_probe.stdout }}
+        success_msg: >-
+          KBS answers over HTTPS with the pinned CA only; admin API needs the admin token; the AS and the RVPS
+          accept only Trustee's own services
+  always:
+    - name: "trustee | validate | Delete the probe pod"
+      kubernetes.core.k8s:
+        state: absent
+        kind: Pod
+        name: "{{ _probe }}"
+        namespace: "{{ trustee_namespace }}"
+        wait: false

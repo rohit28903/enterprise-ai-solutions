@@ -1,0 +1,74 @@
+---
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# Runs kbs-client in a short-lived pod with the admin token and the pinned CA, then deletes it.
+# Input: _tp_script (shell). Output: _tp_kc (the pod's log).
+- name: "trustee_policy | Run kbs-client in the cluster"
+  block:
+    - name: "trustee_policy | Start the kbs-client pod"
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: "{{ _tp_uploader }}"
+            namespace: "{{ trustee_namespace }}"
+            labels:
+              app.kubernetes.io/managed-by: ai-solutions
+              app.kubernetes.io/part-of: trustee
+          spec:
+            restartPolicy: Never
+            automountServiceAccountToken: false
+            terminationGracePeriodSeconds: 1
+            containers:
+              - name: kbs-client
+                image: "{{ trustee_kbs_client_image }}"
+                imagePullPolicy: IfNotPresent
+                command: ["sh", "-c", "{{ _tp_script }}"]
+                env:
+                  - {name: HOME, value: /tmp}
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities: {drop: [ALL]}
+                  seccompProfile: {type: RuntimeDefault}
+                volumeMounts:
+                  - {name: ca, mountPath: /ca, readOnly: true}
+                  - {name: admin, mountPath: /admin, readOnly: true}
+                  - {name: files, mountPath: /files, readOnly: true}
+            volumes:
+              - name: ca
+                secret:
+                  secretName: "{{ _tp_tls_secret }}"
+                  items: [{key: ca.crt, path: ca.crt}]
+              - name: admin
+                secret:
+                  secretName: "{{ _tp_admin_secret }}"
+                  items: [{key: KBS_ADMIN_TOKEN, path: token}]
+              - name: files
+                configMap:
+                  name: "{{ _tp_files_configmap }}"
+                  optional: true
+
+    - name: "trustee_policy | Wait for kbs-client to finish"
+      kubernetes.core.k8s_info:
+        kind: Pod
+        name: "{{ _tp_uploader }}"
+        namespace: "{{ trustee_namespace }}"
+      register: _tp_pod
+      until: (_tp_pod.resources | first | default({})).status.phase | default('') in ['Succeeded', 'Failed']
+      retries: 60
+      delay: 3
+
+    - name: "trustee_policy | Read the kbs-client output"
+      ansible.builtin.command: kubectl -n {{ trustee_namespace }} logs {{ _tp_uploader }}
+      register: _tp_kc
+      changed_when: false
+  always:
+    - name: "trustee_policy | Delete the kbs-client pod"
+      kubernetes.core.k8s:
+        state: absent
+        kind: Pod
+        name: "{{ _tp_uploader }}"
+        namespace: "{{ trustee_namespace }}"
+        wait: true

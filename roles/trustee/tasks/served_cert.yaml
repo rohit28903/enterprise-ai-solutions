@@ -1,0 +1,31 @@
+---
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# Is the KBS serving the certificate that is in the TLS Secret? The KBS reads it only at start, so after a
+# renewal it keeps serving the old one until it restarts. A KBS container started before the Secret's
+# certificate was issued (notBefore) is serving an older certificate. The container's own start time is used,
+# not the pod's, so a container restart inside the same pod counts as a reload.
+# Input: _trustee_tls (k8s_info of the TLS Secret). Output: _trustee_served (dict: stale, notafter, days_left).
+- name: "trustee | Compare the KBS pods with the TLS Secret's certificate"
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      crt=$(printf '%s' "$CRT" | base64 -d)
+      nb=$(date -d "$(printf '%s' "$crt" | openssl x509 -noout -startdate | cut -d= -f2)" +%s)
+      na=$(date -d "$(printf '%s' "$crt" | openssl x509 -noout -enddate | cut -d= -f2)" +%s)
+      stale=false
+      for s in $(kubectl -n {{ trustee_namespace }} get pods -l app=kbs,app.kubernetes.io/instance={{ trustee_release_name }} \
+                 -o jsonpath='{range .items[*]}{range .status.containerStatuses[?(@.name=="kbs")]}{.state.running.startedAt}{"\n"}{end}{end}'); do
+        [ "$(date -d "$s" +%s)" -lt "$nb" ] && stale=true
+      done
+      printf '{"stale": %s, "notafter": "%s", "days_left": %d}\n' "$stale" "$(date -u -d @"$na" +%FT%TZ)" $(( (na - $(date +%s)) / 86400 ))
+    executable: /bin/bash
+  environment:
+    CRT: "{{ _trustee_tls.resources[0].data['tls.crt'] }}"
+  register: _trustee_served_out
+  changed_when: false
+  no_log: true   # the environment holds the Secret's data
+
+- name: "trustee | Record the result"
+  ansible.builtin.set_fact:
+    _trustee_served: "{{ _trustee_served_out.stdout | from_json }}"

@@ -1,0 +1,45 @@
+---
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# =============================================================================
+# Trustee Policy — Teardown
+# =============================================================================
+# Leaves the KBS releasing nothing: the resource policy becomes deny-all and the
+# probe resource is deleted (when Trustee still runs), then the recorded state
+# goes. Sandbox secrets stored by hand stay in the KBS; with deny-all nobody
+# gets them until trustee_policy is installed again.
+
+- name: "trustee_policy | teardown | Shared settings"
+  ansible.builtin.include_tasks: common.yaml
+
+- name: "trustee_policy | teardown | Check whether Trustee still runs"
+  kubernetes.core.k8s_info:
+    kind: Deployment
+    name: "{{ trustee_release_name }}-kbs"
+    namespace: "{{ trustee_namespace }}"
+  register: _tp_kbs
+
+- name: "trustee_policy | teardown | Deny everything and remove the probe"
+  when: _tp_kbs.resources | length > 0
+  block:
+    - name: "trustee_policy | teardown | Run kbs-client"
+      ansible.builtin.include_tasks: kbs_client.yaml
+      vars:
+        _tp_script: >-
+          A="kbs-client --url {{ trustee_kbs_url }} --cert-file /ca/ca.crt config --admin-token-file /admin/token";
+          $A set-resource-policy --deny-all && echo DENY_ALL=ok;
+          $A delete-resource --path {{ trustee_policy_probe_path }} >/dev/null 2>&1; echo PROBE_DELETED
+
+    - name: "trustee_policy | teardown | Assert deny-all"
+      ansible.builtin.assert:
+        that: "'DENY_ALL=ok' in _tp_kc.stdout"
+        fail_msg: "Setting the KBS resource policy to deny-all failed:\n{{ _tp_kc.stdout }}"
+        quiet: true
+
+- name: "trustee_policy | teardown | Remove the recorded state and the policy files"
+  kubernetes.core.k8s:
+    state: absent
+    kind: ConfigMap
+    name: "{{ item }}"
+    namespace: "{{ trustee_namespace }}"
+  loop: ["{{ trustee_policy_state_configmap }}", "{{ _tp_files_configmap }}"]

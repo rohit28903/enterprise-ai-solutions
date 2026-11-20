@@ -1,0 +1,134 @@
+---
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# =============================================================================
+# Trustee Policy — TDX reference values for Trustee's RVPS
+# =============================================================================
+# Trustee's TDX rules compare a TD's firmware (mr_td), kernel (rtmr_1), command line (rtmr_2), CPU features
+# (xfam) and two boot events with reference values. They are computed here from a short-lived reference TD on a
+# TDX node: its QEMU process names the firmware, kernel and command line Kata really uses (the command line
+# carries this installation's proxy settings, so it can't be a constant). Sets _tp_refvals ({} when skipped).
+
+- name: "trustee_policy | refvals | No reference values by default"
+  ansible.builtin.set_fact:
+    _tp_refvals: {}
+
+- name: "trustee_policy | refvals | Find the TDX nodes"
+  kubernetes.core.k8s_info:
+    kind: Node
+    label_selectors:
+      - "{{ kata_tdx_node_label_key | default('ei-tdx-eligible') }}=true"
+  register: _tp_rv_nodes
+
+- name: "trustee_policy | refvals | Skip without a TDX node"
+  ansible.builtin.debug:
+    msg: "No TDX node: no TDX reference values registered (coco-dev or no TDX hardware)."
+  when: _tp_rv_nodes.resources | length == 0 or _tp_cm.resources[0].data.runtimeClass != 'kata-qemu-tdx'
+
+- name: "trustee_policy | refvals | Compute on a TDX node"
+  when: _tp_rv_nodes.resources | length > 0 and _tp_cm.resources[0].data.runtimeClass == 'kata-qemu-tdx'
+  vars:
+    _node: "{{ _tp_rv_nodes.resources[0] }}"
+    _hosts: "{{ ((groups['kube_control_plane'] | default([])) + (groups['kube_node'] | default([]))) | unique }}"
+    _ids: "{{ [_node.metadata.name, _node.metadata.labels['kubernetes.io/hostname'] | default('')] | intersect(_hosts) }}"
+    _pod: "{{ trustee_release_name }}-reference-td"
+  block:
+    # Inventory hosts are matched to Kubernetes nodes by node name or kubernetes.io/hostname; a single-host
+    # inventory is that host (as in kata_containers)
+    - name: "trustee_policy | refvals | Pick the inventory host of {{ _node.metadata.name }}"
+      ansible.builtin.set_fact:
+        _tp_rv_host: "{{ (_ids | first) if (_ids | length > 0) else ((_hosts | first) if (_hosts | length == 1) else '') }}"
+
+    - name: "trustee_policy | refvals | Fail when the node has no inventory host"
+      ansible.builtin.fail:
+        msg: >-
+          TDX node {{ _node.metadata.name }} matches no inventory host (kube_control_plane / kube_node), so the
+          reference values can't be computed there. Align the inventory host names with the node names, or set
+          trustee_reference_values: none and register them yourself (docs/configuration/trustee.md).
+      when: _tp_rv_host | length == 0
+
+    - name: "trustee_policy | refvals | Reference TD"
+      block:
+        - name: "trustee_policy | refvals | Namespace (not opted in to the contract)"
+          kubernetes.core.k8s:
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Namespace
+              metadata:
+                name: "{{ trustee_reference_values_namespace }}"
+                labels: {"pod-security.kubernetes.io/enforce": "restricted", app.kubernetes.io/managed-by: ai-solutions}
+
+        - name: "trustee_policy | refvals | Start the reference TD"
+          kubernetes.core.k8s:
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: "{{ _pod }}"
+                namespace: "{{ trustee_reference_values_namespace }}"
+              spec:
+                runtimeClassName: "{{ _tp_cm.resources[0].data.runtimeClass }}"
+                nodeName: "{{ _node.metadata.name }}"
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                terminationGracePeriodSeconds: 1
+                securityContext: {runAsNonRoot: true, runAsUser: 65534, seccompProfile: {type: RuntimeDefault}}
+                containers:
+                  - name: idle
+                    image: "{{ trustee_policy_e2e_image }}"
+                    imagePullPolicy: Always
+                    command: ["sleep", "600"]
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      capabilities: {drop: [ALL]}
+                    resources: {limits: {cpu: "1", memory: 256Mi}}
+
+        # The TD's QEMU starts with the pod sandbox, before the image is pulled
+        - name: "trustee_policy | refvals | Find the reference TD's sandbox"
+          ansible.builtin.shell:
+            cmd: |
+              set -o pipefail
+              export PATH="${PATH}:/usr/local/bin:/usr/bin{{ (':' ~ kubespray_dir ~ '/bin') if kubespray_dir is defined else '' }}"
+              sid=$(crictl pods --namespace {{ trustee_reference_values_namespace }} --name '^{{ _pod }}$' -q | head -1)
+              [ -n "$sid" ] && pgrep -f "sandbox-$sid" >/dev/null && echo "$sid"
+            executable: /bin/bash
+          become: true
+          delegate_to: "{{ _tp_rv_host }}"
+          register: _tp_rv_sid
+          until: _tp_rv_sid.rc == 0 and _tp_rv_sid.stdout | trim | length > 0
+          retries: 60
+          delay: 3
+          changed_when: false
+
+        - name: "trustee_policy | refvals | Compute the values from the TD's QEMU"
+          ansible.builtin.script:
+            cmd: "kata_tdx_refvals.py {{ _tp_rv_sid.stdout | trim }}"
+            executable: python3
+          become: true
+          delegate_to: "{{ _tp_rv_host }}"
+          register: _tp_rv_out
+          changed_when: false
+      always:
+        - name: "trustee_policy | refvals | Remove the reference TD"
+          kubernetes.core.k8s:
+            state: absent
+            kind: Namespace
+            name: "{{ trustee_reference_values_namespace }}"
+            wait: true
+            wait_timeout: 180
+
+    - name: "trustee_policy | refvals | Record the values"
+      vars:
+        _v: "{{ _tp_rv_out.stdout | from_json }}"
+      ansible.builtin.set_fact:
+        # lists: the policy uses `in`; tdvfkernel / tdvfkernelparams: single values (the policy uses ==)
+        _tp_refvals:
+          mr_td: ["{{ _v.mr_td }}"]
+          rtmr_1: ["{{ _v.rtmr_1 }}"]
+          rtmr_2: ["{{ _v.rtmr_2 }}"]
+          xfam: "{{ trustee_tdx_xfam | list }}"
+          tdvfkernel: "{{ _v.tdvfkernel }}"
+          tdvfkernelparams: "{{ _v.tdvfkernelparams }}"
+        _tp_refvals_inputs: "{{ _v.bios }}, {{ _v.kernel }}, command line sha256 {{ _v.cmdline_sha256[:16] }}"

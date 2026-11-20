@@ -1,0 +1,132 @@
+---
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# =============================================================================
+# Trustee Policy — Validate
+# =============================================================================
+# 1. The recorded policy state matches the contract's current initdata (else the policies are stale).
+# 2. Optional end-to-end (trustee_policy_validate_e2e): a confidential pod fetches the probe resource
+#    through its CDH; a pod whose initdata has one harmless change is refused (exit 3 + a KBS 403).
+
+- name: "trustee_policy | validate | Shared settings"
+  ansible.builtin.include_tasks: common.yaml
+
+- name: "trustee_policy | validate | Warn about the TCB exception"
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: trustee_tdx_min_tcb_date is {{ trustee_tdx_min_tcb_date }}: TDX platforms that Intel rates
+      OutOfDate are trusted when their TCB date is not older. Update the BIOS / microcode / TDX module,
+      then remove the setting.
+  when: trustee_tdx_min_tcb_date | default('', true) | string | length > 0
+
+- name: "trustee_policy | validate | Read the contract and the recorded state"
+  kubernetes.core.k8s_info:
+    kind: ConfigMap
+    name: "{{ item.name }}"
+    namespace: "{{ item.namespace }}"
+  loop:
+    - {name: "{{ cc_configmap_name | default('confidential-runtime') }}", namespace: "{{ cc_configmap_namespace | default('kube-system') }}"}
+    - {name: "{{ trustee_policy_state_configmap }}", namespace: "{{ trustee_namespace }}"}
+  loop_control:
+    label: "{{ item.namespace }}/{{ item.name }}"
+  register: _tp_v
+
+- name: "trustee_policy | validate | Read the KBS data volume"
+  kubernetes.core.k8s_info:
+    kind: PersistentVolumeClaim
+    name: "{{ trustee_release_name }}-kbs-data"
+    namespace: "{{ trustee_namespace }}"
+  register: _tp_v_pvc
+
+- name: "trustee_policy | validate | Assert the policies match the current initdata"
+  vars:
+    _contract: "{{ (_tp_v.results[0].resources | first | default({})).data | default({}) }}"
+    _state: "{{ (_tp_v.results[1].resources | first | default({})).data | default({}) }}"
+  ansible.builtin.assert:
+    that:
+      - _contract.initdataDigest is defined
+      - _state.contractDigest | default('') == _contract.initdataDigest
+      - _contract.initdataDigest in (_state.approvedDigests | default('')).split(',')
+      - _state.kbsDataVolume | default('') == (_tp_v_pvc.resources | first | default({})).metadata.uid | default('none')
+    fail_msg: >-
+      The Trustee policies were loaded for initdata {{ _state.contractDigest | default('(none)') }} into KBS data
+      volume {{ _state.kbsDataVolume | default('(none)') }}; now the contract publishes
+      {{ _contract.initdataDigest | default('(none)') }} and the volume is
+      {{ (_tp_v_pvc.resources | first | default({})).metadata.uid | default('(none)') }}. Stale or lost policies:
+      TDs would be refused. Re-run: toolkit_manager.sh install trustee_policy
+    success_msg: >-
+      Policies loaded for the current initdata {{ _contract.initdataDigest | default('') }}
+      (mode {{ _state.attestationMode | default('?') }})
+
+# RVPS keeps a reference value for 12 months; a lost or expired value makes every TDX TD fail attestation
+- name: "trustee_policy | validate | Reference values"
+  vars:
+    _state: "{{ (_tp_v.results[1].resources | first | default({})).data | default({}) }}"
+  when: _state.referenceValueNames | default('') | length > 0
+  block:
+    - name: "trustee_policy | validate | Age of the reference values"
+      ansible.builtin.set_fact:
+        _tp_v_rv_age: "{{ (now(utc=true) - (_state.referenceValuesRegistered | to_datetime('%Y-%m-%dT%H:%M:%SZ'))).days }}"
+
+    - name: "trustee_policy | validate | Fail when the reference values have expired"
+      ansible.builtin.assert:
+        that: _tp_v_rv_age | int < 365
+        fail_msg: >-
+          The TDX reference values were registered {{ _state.referenceValuesRegistered }} ({{ _tp_v_rv_age }} days ago):
+          RVPS has dropped them, so TDX TDs fail attestation. Re-run: toolkit_manager.sh install trustee_policy
+        quiet: true
+
+    - name: "trustee_policy | validate | Warn when the reference values expire soon"
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: the TDX reference values were registered {{ _state.referenceValuesRegistered }}; RVPS drops them
+          after 365 days. Re-run install trustee_policy (it re-registers them after
+          {{ trustee_reference_values_refresh_days }} days).
+      when: _tp_v_rv_age | int > trustee_reference_values_warn_days | int
+
+    - name: "trustee_policy | validate | Read the uploaded values"
+      kubernetes.core.k8s_info:
+        kind: ConfigMap
+        name: "{{ _tp_files_configmap }}"
+        namespace: "{{ trustee_namespace }}"
+      register: _tp_v_files
+
+    - name: "trustee_policy | validate | Read the values back from RVPS"
+      ansible.builtin.include_tasks: kbs_client.yaml
+      vars:
+        _tp_script: >-
+          A="kbs-client --url {{ trustee_kbs_url }} --cert-file /ca/ca.crt config --admin-token-file /admin/token";
+          for n in {{ _state.referenceValueNames | split(',') | join(' ') }}; do echo "RV_$n=$($A get-reference-value --id $n 2>&1 | tr -d '\n')"; done
+
+    - name: "trustee_policy | validate | Assert RVPS holds the registered values"
+      vars:
+        _want: "{{ (_tp_v_files.resources | first).data['refvals.json'] | from_json }}"
+        _line: "{{ _tp_kc.stdout_lines | select('match', '^RV_' ~ item ~ '=') | first | default('') }}"
+      ansible.builtin.assert:
+        that: "[_want[item]] | flatten | reject('in', _line) | list | length == 0"
+        fail_msg: >-
+          RVPS doesn't hold the registered reference value {{ item }} (got: {{ _line[:200] }}). The RVPS volume was
+          lost or replaced: re-run install trustee_policy.
+        quiet: true
+      loop: "{{ _state.referenceValueNames | split(',') }}"
+
+- name: "trustee_policy | validate | Decide whether the end-to-end test can run"
+  when: trustee_policy_validate_e2e | bool
+  block:
+    - name: "trustee_policy | validate | Look for TDX-capable nodes"
+      kubernetes.core.k8s_info:
+        kind: Node
+        label_selectors:
+          - "{{ kata_tdx_node_label_key | default('ei-tdx-eligible') }}=true"
+      register: _tp_tdx_nodes
+
+    - name: "trustee_policy | validate | Skip without TDX and without development mode"
+      ansible.builtin.debug:
+        msg: >-
+          End-to-end skipped: no TDX-capable node, and trustee_allow_sample is off, so a pod without a TEE can't be
+          released anything (that is the intended production behaviour).
+      when: _tp_tdx_nodes.resources | length == 0 and not (trustee_allow_sample | bool)
+
+    - name: "trustee_policy | validate | End-to-end"
+      when: _tp_tdx_nodes.resources | length > 0 or (trustee_allow_sample | bool)
+      ansible.builtin.include_tasks: validate_e2e.yaml

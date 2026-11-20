@@ -1,0 +1,264 @@
+---
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# =============================================================================
+# Trustee Policy — Load the attestation and resource policies
+# =============================================================================
+
+- name: "trustee_policy | Shared settings"
+  ansible.builtin.include_tasks: common.yaml
+
+- name: "trustee_policy | Read the confidential-runtime contract"
+  kubernetes.core.k8s_info:
+    kind: ConfigMap
+    name: "{{ cc_configmap_name | default('confidential-runtime') }}"
+    namespace: "{{ cc_configmap_namespace | default('kube-system') }}"
+  register: _tp_cm
+
+- name: "trustee_policy | Fail when the contract is missing"
+  ansible.builtin.fail:
+    msg: >-
+      The confidential-runtime ConfigMap was not found: install confidential_containers first
+      (toolkit_manager.sh install confidential_containers), then re-run trustee_policy.
+  when: _tp_cm.resources | length == 0 or not ((_tp_cm.resources[0].data.initdataDigest | default('')).startswith('sha384:'))
+
+# The contract makes a TD load its image-security policy from the KBS before its first image pull: store it where
+# the contract points, inside this KBS's sandbox repository (the resource policy releases only that)
+- name: "trustee_policy | Locate the image-security policy"
+  vars:
+    _uri: "{{ _tp_cm.resources[0].data.imageSecurityPolicyUri | default('') }}"
+  ansible.builtin.set_fact:
+    _tp_img_policy_path: "{{ _uri | regex_replace('^kbs:///', '') }}"
+
+- name: "trustee_policy | Fail when the contract names no image-security policy in this KBS's repository"
+  ansible.builtin.fail:
+    msg: >-
+      The contract's imageSecurityPolicyUri is '{{ _tp_cm.resources[0].data.imageSecurityPolicyUri | default('') }}'.
+      It must be kbs:///{{ trustee_policy_repo }}/<type>/<tag> (confidential_containers' cc_image_security_policy_uri),
+      so TDs can't start without attesting. Re-run toolkit_manager.sh install confidential_containers, then
+      trustee_policy.
+  when: >-
+    not (_tp_cm.resources[0].data.imageSecurityPolicyUri | default('')).startswith('kbs:///')
+    or not _tp_img_policy_path.startswith(trustee_policy_repo ~ '/')
+    or _tp_img_policy_path.split('/') | length != 3
+
+- name: "trustee_policy | Check Trustee is installed"
+  kubernetes.core.k8s_info:
+    kind: Deployment
+    name: "{{ trustee_release_name }}-kbs"
+    namespace: "{{ trustee_namespace }}"
+  register: _tp_kbs
+  failed_when: _tp_kbs.resources | length == 0
+
+# Each approved digest in both forms the token can carry: hex (TDX MRCONFIGID) and base64 (sample attester)
+- name: "trustee_policy | Build the approved initdata list"
+  vars:
+    _digests: "{{ [_tp_cm.resources[0].data.initdataDigest] + trustee_policy_extra_digests | unique }}"
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - -c
+      - |
+        import base64, json, re, sys
+        out = []
+        for d in json.loads(sys.argv[1]):
+            m = re.fullmatch(r"sha384:([0-9a-f]{96})", d.strip().lower())
+            if not m:
+                sys.exit("not a sha384:<hex> digest: " + d)
+            out += [m.group(1), base64.b64encode(bytes.fromhex(m.group(1))).decode()]
+        print(json.dumps(out))
+      - "{{ _digests | to_json }}"
+  register: _tp_approved_out
+  changed_when: false
+
+- name: "trustee_policy | Record the approved list"
+  ansible.builtin.set_fact:
+    _tp_approved: "{{ _tp_approved_out.stdout | from_json }}"
+    _tp_digests: "{{ [_tp_cm.resources[0].data.initdataDigest] + trustee_policy_extra_digests | unique }}"
+
+- name: "trustee_policy | Development mode (sample attester)"
+  when: trustee_allow_sample | bool
+  block:
+    - name: "trustee_policy | Look for TDX-capable nodes"
+      kubernetes.core.k8s_info:
+        kind: Node
+        label_selectors:
+          - "{{ kata_tdx_node_label_key | default('ei-tdx-eligible') }}=true"
+      register: _tp_tdx_nodes
+
+    - name: "trustee_policy | Refuse the sample attester on a cluster with TDX nodes"
+      ansible.builtin.fail:
+        msg: >-
+          trustee_allow_sample is meant for clusters without TDX (coco-dev), but
+          {{ _tp_tdx_nodes.resources | map(attribute='metadata.name') | join(', ') }} can run TDX guests. With it on,
+          anyone who copies the approved initdata can read the sandbox resources. Turn it off, or set
+          trustee_allow_sample_force: true.
+      when: _tp_tdx_nodes.resources | length > 0 and not (trustee_allow_sample_force | bool)
+
+    - name: "trustee_policy | Warn about development mode"
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: trustee_allow_sample is on (development only): clients without a TEE that present the
+          approved initdata get the {{ trustee_policy_repo }}/ resources.
+
+- name: "trustee_policy | Check trustee_tdx_min_tcb_date"
+  when: trustee_tdx_min_tcb_date | default('', true) | string | length > 0
+  block:
+    - name: "trustee_policy | trustee_tdx_min_tcb_date is a date"
+      ansible.builtin.assert:
+        that: trustee_tdx_min_tcb_date | string is match('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        fail_msg: "trustee_tdx_min_tcb_date must be a date YYYY-MM-DD (got '{{ trustee_tdx_min_tcb_date }}')"
+        quiet: true
+
+    - name: "trustee_policy | Warn about the TCB exception"
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: trustee_tdx_min_tcb_date is {{ trustee_tdx_min_tcb_date }}: TDX platforms that Intel rates
+          OutOfDate are trusted when their TCB date is not older. Update the BIOS / microcode / TDX module,
+          then remove the setting.
+
+# Extra rules must go through the guarded `extra_allow` (outside the sandbox repo): one that defines
+# `allow` itself would bypass the guard and could release the sandbox resources
+- name: "trustee_policy | Refuse extra rules that define allow directly"
+  ansible.builtin.fail:
+    msg: >-
+      trustee_policy_extra_rules item {{ item.0 }} defines `allow` directly. Define `extra_allow if { ... }`
+      instead: it is applied only outside {{ trustee_policy_repo }}/, so it can't widen access to the sandbox
+      resources.
+  # \\ : a Jinja string turns \b into a backspace
+  when: item.1 is search('(?m)^\\s*(default\\s+)?allow\\b')
+  loop: "{{ range(trustee_policy_extra_rules | length) | zip(trustee_policy_extra_rules) | list }}"
+  loop_control:
+    label: "trustee_policy_extra_rules[{{ item.0 }}]"
+
+- name: "trustee_policy | Render the policies"
+  ansible.builtin.set_fact:
+    _tp_as_policy: "{{ lookup('ansible.builtin.template', 'as-policy.rego.j2') }}"
+    _tp_res_policy: "{{ lookup('ansible.builtin.template', 'resource-policy.rego.j2') }}"
+
+- name: "trustee_policy | Read the KBS data volume"
+  kubernetes.core.k8s_info:
+    kind: PersistentVolumeClaim
+    name: "{{ trustee_release_name }}-kbs-data"
+    namespace: "{{ trustee_namespace }}"
+  register: _tp_pvc
+
+- name: "trustee_policy | Read the recorded state"
+  kubernetes.core.k8s_info:
+    kind: ConfigMap
+    name: "{{ trustee_policy_state_configmap }}"
+    namespace: "{{ trustee_namespace }}"
+  register: _tp_state
+
+- name: "trustee_policy | TDX reference values"
+  ansible.builtin.include_tasks: refvals.yaml
+  when: trustee_reference_values | default('auto') == 'auto'
+
+- name: "trustee_policy | No TDX reference values (trustee_reference_values: none)"
+  ansible.builtin.set_fact:
+    _tp_refvals: {}
+  when: trustee_reference_values | default('auto') != 'auto'
+
+# Upload only when something changed (re-runs are no-ops); a KBS that lost its data is caught by validate.
+# RVPS drops reference values 12 months after registration, so they are also re-registered once the last
+# registration is older than trustee_reference_values_refresh_days.
+- name: "trustee_policy | Desired state"
+  vars:
+    _recorded: "{{ (_tp_state.resources | first | default({})).data | default({}) }}"
+    _base:
+      contractDigest: "{{ _tp_cm.resources[0].data.initdataDigest }}"
+      approvedDigests: "{{ _tp_digests | join(',') }}"
+      attestationPolicySha256: "{{ _tp_as_policy | hash('sha256') }}"
+      resourcePolicySha256: "{{ _tp_res_policy | hash('sha256') }}"
+      probe: "{{ trustee_policy_probe_path }}"
+      imageSecurityPolicy: "{{ _tp_img_policy_path }}"
+      imageSecurityPolicySha256: "{{ trustee_policy_image_security_policy | to_json(sort_keys=true) | hash('sha256') }}"
+      attestationMode: "{{ 'sample-dev' if trustee_allow_sample | bool else 'tdx' }}"
+      trusteeVersion: "{{ trustee_version }}"
+      kbsDataVolume: "{{ (_tp_pvc.resources | first | default({})).metadata.uid | default('none') }}"
+      referenceValuesSha256: "{{ (_tp_refvals | to_json(sort_keys=true) | hash('sha256')) if _tp_refvals | length > 0 else '' }}"
+      referenceValueNames: "{{ _tp_refvals | dict2items | map(attribute='key') | sort | join(',') }}"
+    _age_days: >-
+      {{ ((now(utc=true) - (_recorded.referenceValuesRegistered | to_datetime('%Y-%m-%dT%H:%M:%SZ'))).days)
+         if _recorded.referenceValuesRegistered | default('') | length > 0 else 100000 }}
+    _changed: "{{ (_recorded | dict2items | rejectattr('key', 'eq', 'referenceValuesRegistered') | items2dict) != _base }}"
+    _due: "{{ _tp_refvals | length > 0 and _age_days | int > trustee_reference_values_refresh_days | int }}"
+  ansible.builtin.set_fact:
+    _tp_upload: "{{ _changed | bool or _due | bool }}"
+    _tp_desired: >-
+      {{ _base | combine({'referenceValuesRegistered':
+           ('' if _tp_refvals | length == 0
+            else (now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') if (_changed | bool or _due | bool)
+                  else _recorded.referenceValuesRegistered | default('')))}) }}
+
+- name: "trustee_policy | Upload the policies"
+  when: _tp_upload | bool
+  block:
+    - name: "trustee_policy | Publish the policy files"
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: "{{ _tp_files_configmap }}"
+            namespace: "{{ trustee_namespace }}"
+            labels:
+              app.kubernetes.io/managed-by: ai-solutions
+              app.kubernetes.io/part-of: trustee
+          data:
+            as-policy.rego: "{{ _tp_as_policy }}"
+            resource-policy.rego: "{{ _tp_res_policy }}"
+            probe: "{{ trustee_policy_probe_value }}"
+            image-security-policy.json: "{{ trustee_policy_image_security_policy | to_json }}"
+            refvals.json: "{{ _tp_refvals | to_json }}"
+
+    - name: "trustee_policy | Upload with kbs-client"
+      ansible.builtin.include_tasks: kbs_client.yaml
+      vars:
+        _tp_script: >-
+          A="kbs-client --url {{ trustee_kbs_url }} --cert-file /ca/ca.crt config --admin-token-file /admin/token";
+          $A set-attestation-policy --type rego --id default_cpu --policy-file /files/as-policy.rego && echo UPLOAD_AS=ok;
+          $A set-resource-policy --policy-file /files/resource-policy.rego && echo UPLOAD_RES=ok;
+          $A set-resource --path {{ trustee_policy_probe_path }} --resource-file /files/probe && echo UPLOAD_PROBE=ok;
+          $A set-resource --path {{ _tp_img_policy_path }} --resource-file /files/image-security-policy.json && echo UPLOAD_IMGPOL=ok
+          {%- if _tp_refvals | length > 0 %};
+          $A set-reference-value --type sample --provenance-file /files/refvals.json && echo UPLOAD_RV=ok
+          {%- endif %}
+
+    - name: "trustee_policy | Assert the upload"
+      ansible.builtin.assert:
+        that:
+          - "'UPLOAD_AS=ok' in _tp_kc.stdout"
+          - "'UPLOAD_RES=ok' in _tp_kc.stdout"
+          - "'UPLOAD_PROBE=ok' in _tp_kc.stdout"
+          - "'UPLOAD_IMGPOL=ok' in _tp_kc.stdout"
+          - "_tp_refvals | length == 0 or 'UPLOAD_RV=ok' in _tp_kc.stdout"
+        fail_msg: "Uploading the Trustee policies failed:\n{{ _tp_kc.stdout }}"
+        quiet: true
+
+    - name: "trustee_policy | Record the uploaded state"
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: "{{ trustee_policy_state_configmap }}"
+            namespace: "{{ trustee_namespace }}"
+            labels:
+              app.kubernetes.io/managed-by: ai-solutions
+              app.kubernetes.io/part-of: trustee
+          data: "{{ _tp_desired }}"
+
+- name: "trustee_policy | Summary"
+  ansible.builtin.debug:
+    msg:
+      - "Trustee policies for {{ trustee_kbs_url }}"
+      - "  Approved initdata : {{ _tp_digests | join(', ') }}"
+      - "  Resources         : {{ trustee_policy_repo }}/... only for TDs with that initdata on {{ 'TDX (or sample: DEVELOPMENT)' if trustee_allow_sample | bool else 'TDX' }}"
+      - "  Probe resource    : {{ trustee_policy_probe_path }}"
+      - "  Image policy      : {{ _tp_img_policy_path }} (a TD loads it before its first image pull, so it must attest first)"
+      - "  TDX TCB           : {{ ('UpToDate, or OutOfDate with a TCB date from ' ~ trustee_tdx_min_tcb_date ~ ' (exception)') if (trustee_tdx_min_tcb_date | default('', true) | string | length > 0) else 'UpToDate' }}"
+      - "  Reference values  : {{ ('registered ' ~ _tp_desired.referenceValuesRegistered ~ ' (' ~ _tp_desired.referenceValueNames ~ '; from ' ~ _tp_refvals_inputs | default('?') ~ ')') if _tp_refvals | length > 0 else 'none registered' }}"
+      - "Re-run trustee_policy whenever the initdata changes (agent policy, KBS address or CA)."

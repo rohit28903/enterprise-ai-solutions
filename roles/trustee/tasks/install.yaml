@@ -1,0 +1,312 @@
+---
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# =============================================================================
+# Trustee — Install the KBS + attestation service (Helm chart from the release)
+# =============================================================================
+
+- name: "trustee | Resolve the TLS secret"
+  ansible.builtin.set_fact:
+    _trustee_tls_secret: "{{ trustee_tls_secret | default('', true) | trim or trustee_cert_secret }}"
+    _trustee_own_tls: "{{ (trustee_tls_secret | default('', true) | trim) | length == 0 }}"
+
+- name: "trustee | Check cert-manager is installed (it issues the KBS certificate)"
+  when: _trustee_own_tls | bool
+  kubernetes.core.k8s_info:
+    api_version: apiextensions.k8s.io/v1
+    kind: CustomResourceDefinition
+    name: certificates.cert-manager.io
+  register: _trustee_cm_crd
+  failed_when: _trustee_cm_crd.resources | length == 0
+
+# The chart isn't published to a Helm registry: clone the release tag and check the commit.
+# A checkout already at the pinned commit is reused; anything else is cloned afresh (the git
+# module can't re-fetch a tag into an existing shallow clone).
+# clone/update off: only reads the current commit ("before"), changes nothing
+- name: "trustee | Check an existing Trustee checkout"
+  ansible.builtin.git:
+    repo: "{{ trustee_repo }}"
+    dest: "{{ trustee_src_dir }}"
+    version: "{{ trustee_commit }}"
+    clone: false
+    update: false
+  register: _trustee_head
+  failed_when: false
+
+- name: "trustee | Fetch the Trustee {{ trustee_version }} source (Helm chart)"
+  when: (_trustee_head.before | default('', true)) != trustee_commit
+  block:
+    - name: "trustee | Remove a stale checkout"
+      ansible.builtin.file:
+        path: "{{ trustee_src_dir }}"
+        state: absent
+
+    - name: "trustee | Clone tag v{{ trustee_version }}"
+      ansible.builtin.git:
+        repo: "{{ trustee_repo }}"
+        dest: "{{ trustee_src_dir }}"
+        version: "v{{ trustee_version }}"
+        depth: 1
+        single_branch: true
+      environment:
+        https_proxy: "{{ https_proxy | default('') }}"
+        http_proxy: "{{ http_proxy | default('') }}"
+        no_proxy: "{{ no_proxy | default('') }}"
+      register: _trustee_git
+      until: _trustee_git is succeeded
+      retries: "{{ helm_retries }}"
+      delay: 15
+
+- name: "trustee | Read the checked-out commit"
+  ansible.builtin.git:
+    repo: "{{ trustee_repo }}"
+    dest: "{{ trustee_src_dir }}"
+    version: "{{ trustee_commit }}"
+    clone: false
+    update: false
+  register: _trustee_head
+
+- name: "trustee | Check the source is the pinned commit"
+  ansible.builtin.assert:
+    that: _trustee_head.before == trustee_commit
+    fail_msg: >-
+      {{ trustee_repo }} tag v{{ trustee_version }} is commit {{ _trustee_head.before }}, expected
+      {{ trustee_commit }} (trustee_commit). The tag moved, or the version and commit don't match.
+    quiet: true
+
+# The chart's containers drop all capabilities and use RuntimeDefault seccomp (Pod Security "baseline";
+# "restricted" also needs runAsNonRoot, which the images don't set)
+- name: "trustee | Create namespace"
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: "{{ trustee_namespace }}"
+        labels: "{{ _pss_labels if (enforce_pss | default(false) | bool) else {} }}"
+  vars:
+    _pss_labels:
+      pod-security.kubernetes.io/enforce: "baseline"
+      pod-security.kubernetes.io/audit: "baseline"
+      pod-security.kubernetes.io/warn: "baseline"
+
+- name: "trustee | Persistent volumes for the KBS, AS and RVPS data"
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: "{{ trustee_release_name }}-{{ item }}-data"
+        namespace: "{{ trustee_namespace }}"
+        labels:
+          app.kubernetes.io/managed-by: ai-solutions
+          app.kubernetes.io/part-of: trustee
+      # `omit` doesn't work inside a definition: add storageClassName only when set
+      spec: "{{ _spec | combine({'storageClassName': trustee_storage_class} if trustee_storage_class | length > 0 else {}) }}"
+  vars:
+    _spec:
+      accessModes: ["ReadWriteOnce"]
+      resources:
+        requests:
+          storage: "{{ trustee_storage_size }}"
+  loop: [kbs, as, rvps]
+
+- name: "trustee | Issue the KBS CA and serving certificate (cert-manager)"
+  when: _trustee_own_tls | bool
+  block:
+    - name: "trustee | Apply the cert-manager issuers and certificates"
+      kubernetes.core.k8s:
+        state: present
+        definition: "{{ lookup('ansible.builtin.template', 'tls.yaml.j2') | from_yaml_all | list }}"
+
+    - name: "trustee | Wait for the certificates"
+      kubernetes.core.k8s_info:
+        api_version: cert-manager.io/v1
+        kind: Certificate
+        name: "{{ item }}"
+        namespace: "{{ trustee_namespace }}"
+        wait: true
+        wait_condition:
+          type: Ready
+          status: "True"
+        wait_timeout: 180
+      loop: ["{{ trustee_ca_secret }}", "{{ trustee_cert_secret }}"]
+
+- name: "trustee | Read the TLS secret"
+  kubernetes.core.k8s_info:
+    kind: Secret
+    name: "{{ _trustee_tls_secret }}"
+    namespace: "{{ trustee_namespace }}"
+  register: _trustee_tls
+  no_log: true   # holds tls.key
+
+- name: "trustee | Fail when the TLS secret is missing or has no CA"
+  ansible.builtin.fail:
+    msg: >-
+      Secret {{ trustee_namespace }}/{{ _trustee_tls_secret }} is missing, or has no tls.crt / tls.key / ca.crt.
+      TDs pin its ca.crt (the CA that signs the KBS certificate).
+  when: >-
+    _trustee_tls.resources | length == 0
+    or (['tls.crt', 'tls.key', 'ca.crt'] | difference((_trustee_tls.resources[0].data | default({})).keys()) | length > 0)
+
+# The chart lists two optional subcharts (PostgreSQL, Valkey; both off here) that Helm still wants present:
+# fetch them once per checkout (Chart.lock pins them), not on every install
+- name: "trustee | Check the chart's subcharts"
+  ansible.builtin.find:
+    paths: "{{ trustee_src_dir }}/deployment/helm-chart/charts"
+    patterns: "*.tgz"
+  register: _trustee_subcharts
+
+- name: "trustee | Fetch the chart's subcharts (once)"
+  ansible.builtin.command: helm dependency build "{{ trustee_src_dir }}/deployment/helm-chart"
+  environment:
+    https_proxy: "{{ https_proxy | default('') }}"
+    http_proxy: "{{ http_proxy | default('') }}"
+    no_proxy: "{{ no_proxy | default('') }}"
+  when: _trustee_subcharts.matched < 2
+  changed_when: true
+  register: _trustee_dep
+  until: _trustee_dep is succeeded
+  retries: "{{ helm_retries }}"
+  delay: 15
+
+# Kubernetes doesn't restart a pod when only its ConfigMap changes, and the chart has no
+# checksum annotations. So the service configs and deployments are read around the Helm run,
+# and a service whose config changed but whose pods didn't roll is restarted below.
+- name: "trustee | Read the service configs before the Helm run"
+  kubernetes.core.k8s_info:
+    kind: ConfigMap
+    namespace: "{{ trustee_namespace }}"
+    name: "{{ trustee_release_name }}-{{ item }}-config"
+  loop: [as, kbs, rvps]
+  register: _trustee_cm_before
+
+- name: "trustee | Read the service deployments before the Helm run"
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: Deployment
+    namespace: "{{ trustee_namespace }}"
+    name: "{{ trustee_release_name }}-{{ item }}"
+  loop: [as, kbs, rvps]
+  register: _trustee_dep_before
+
+- name: "trustee | Install Trustee {{ trustee_version }}"
+  kubernetes.core.helm:
+    name: "{{ trustee_release_name }}"
+    chart_ref: "{{ trustee_src_dir }}/deployment/helm-chart"
+    dependency_update: false
+    release_namespace: "{{ trustee_namespace }}"
+    # One values dict, so an unchanged release is not upgraded on every run
+    values:
+      log_level: "{{ trustee_log_level }}"
+      storageBackend:
+        type: LocalFs
+        localFs:
+          persistence:
+            kbs: "{{ trustee_release_name }}-kbs-data"
+            as: "{{ trustee_release_name }}-as-data"
+            rvps: "{{ trustee_release_name }}-rvps-data"
+      kbs:
+        image: {repository: "{{ trustee_images.kbs.repository }}", tag: "{{ trustee_images.kbs.tag }}"}
+        tls:
+          enabled: true
+          secretName: "{{ _trustee_tls_secret }}"
+      as:
+        image: {repository: "{{ trustee_images.as.repository }}", tag: "{{ trustee_images.as.tag }}"}
+        # The AS downloads Intel's collateral (TCB info, QE identity, CRLs) for every TDX/SGX quote
+        extraEnvVars: >-
+          {{ [{'name': 'HTTPS_PROXY', 'value': https_proxy}, {'name': 'https_proxy', 'value': https_proxy},
+              {'name': 'NO_PROXY', 'value': no_proxy | default('')}, {'name': 'no_proxy', 'value': no_proxy | default('')}]
+             if https_proxy | default('') | length > 0 else [] }}
+        verifier:
+          dcap:
+            collateral_service: "{{ trustee_dcap_collateral_service }}"
+      rvps:
+        image: {repository: "{{ trustee_images.rvps.repository }}", tag: "{{ trustee_images.rvps.tag }}"}
+    wait: "{{ helm_wait }}"
+    timeout: "{{ helm_timeout }}"
+  environment:
+    https_proxy: "{{ https_proxy | default('') }}"
+    http_proxy: "{{ http_proxy | default('') }}"
+    no_proxy: "{{ no_proxy | default('') }}"
+  register: _trustee_helm
+  until: _trustee_helm is succeeded
+  retries: "{{ helm_retries }}"
+  delay: 15
+
+- name: "trustee | Read the service configs after the Helm run"
+  kubernetes.core.k8s_info:
+    kind: ConfigMap
+    namespace: "{{ trustee_namespace }}"
+    name: "{{ trustee_release_name }}-{{ item }}-config"
+  loop: [as, kbs, rvps]
+  register: _trustee_cm_after
+
+- name: "trustee | Read the service deployments after the Helm run"
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: Deployment
+    namespace: "{{ trustee_namespace }}"
+    name: "{{ trustee_release_name }}-{{ item }}"
+  loop: [as, kbs, rvps]
+  register: _trustee_dep_after
+
+# Not on a first install (the pods start with the new config) and not when the pod template
+# changed too (generation went up: the pods roll anyway)
+- name: "trustee | Restart the services whose config changed but whose pods didn't roll"
+  ansible.builtin.command: >-
+    kubectl -n {{ trustee_namespace }} rollout restart deployment/{{ trustee_release_name }}-{{ item }}
+  loop: [as, kbs, rvps]
+  loop_control:
+    index_var: _trustee_i
+  vars:
+    _cm_b: "{{ (_trustee_cm_before.results[_trustee_i].resources | first | default({})).data | default({}) }}"
+    _cm_a: "{{ (_trustee_cm_after.results[_trustee_i].resources | first | default({})).data | default({}) }}"
+    _gen_b: "{{ ((_trustee_dep_before.results[_trustee_i].resources | first | default({})).metadata | default({})).generation | default(0) }}"
+    _gen_a: "{{ ((_trustee_dep_after.results[_trustee_i].resources | first | default({})).metadata | default({})).generation | default(0) }}"
+  when:
+    - _trustee_dep_before.results[_trustee_i].resources | length > 0
+    - _cm_b != _cm_a
+    - _gen_b | int == _gen_a | int
+  changed_when: true
+
+# The AS and the RVPS check no callers: only the KBS (and the AS, for the RVPS) may reach them
+- name: "trustee | Restrict the AS and the RVPS to Trustee's own services"
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('ansible.builtin.template', 'networkpolicy.yaml.j2') | from_yaml_all | list }}"
+
+- name: "trustee | Wait for the Trustee services"
+  ansible.builtin.command: >-
+    kubectl -n {{ trustee_namespace }} rollout status deployment/{{ trustee_release_name }}-{{ item }}
+    --timeout={{ trustee_wait_timeout }}
+  loop: [as, rvps, kbs]
+  changed_when: false
+
+- name: "trustee | Check the KBS serves the current certificate"
+  ansible.builtin.include_tasks: served_cert.yaml
+
+- name: "trustee | Restart the KBS to load the renewed certificate"
+  when: _trustee_served.stale | bool
+  block:
+    - name: "trustee | Restart the KBS"
+      ansible.builtin.command: kubectl -n {{ trustee_namespace }} rollout restart deployment/{{ trustee_release_name }}-kbs
+      changed_when: true
+
+    - name: "trustee | Wait for the KBS"
+      ansible.builtin.command: >-
+        kubectl -n {{ trustee_namespace }} rollout status deployment/{{ trustee_release_name }}-kbs
+        --timeout={{ trustee_wait_timeout }}
+      changed_when: false
+
+- name: "trustee | Summary"
+  ansible.builtin.debug:
+    msg:
+      - "Trustee {{ trustee_version }} (KBS + AS + RVPS) in namespace {{ trustee_namespace }}"
+      - "  KBS URL : {{ trustee_kbs_url }}"
+      - "  KBS CA  : {{ trustee_namespace }}/{{ _trustee_tls_secret }} ca.crt (pinned into the initdata by confidential_containers)"
+      - "  Data    : PVCs {{ trustee_release_name }}-{kbs,as,rvps}-data"
+      - "In-cluster Trustee is for development: the cluster admin controls it (docs/configuration/trustee.md)."
+      - "Next: install confidential_containers (pins this KBS), then trustee_policy (loads the attestation policies)."

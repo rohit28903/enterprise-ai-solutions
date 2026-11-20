@@ -1,0 +1,50 @@
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# KBS resource policy (trustee_policy component). Decides which attested client may read which resource.
+package policy
+
+import rego.v1
+
+default allow := false
+
+agtlk_approved_initdata := {
+{% for d in _tp_approved %}
+    "{{ d }}",
+{% endfor %}
+}
+
+{% if trustee_allow_sample | bool %}
+# DEVELOPMENT ONLY (trustee_allow_sample): the sample attester (no TEE) is accepted. Anyone who copies the
+# approved initdata (it isn't secret: it's in a ConfigMap) can then read these resources.
+agtlk_tees := {"tdx", "sample"}
+{% else %}
+agtlk_tees := {"tdx"}
+{% endif %}
+
+cpu := input.submods.cpu0
+
+# Sandbox resources ({{ trustee_policy_repo }}/...): the TD must be affirming under the default policy, present
+# an approved initdata, on a real TEE. Bound to the claims themselves, not only to "affirming": the client picks
+# the AS policy (attestation-policy-selector), so "affirming" alone could come from a weaker policy.
+allow if {
+	data.plugin == "resource"
+	data["resource-path"][0] == "{{ trustee_policy_repo }}"
+	cpu.ear_status == "affirming"
+	"default" in cpu.ear_appraisal_policy_ids
+	cpu.ear_attester_claims.tee in agtlk_tees
+	cpu.ear_attester_claims.init_data in agtlk_approved_initdata
+}
+{% if trustee_policy_extra_rules | length > 0 %}
+
+# Extra rules (trustee_policy_extra_rules) apply only outside {{ trustee_policy_repo }}/
+allow if {
+	data.plugin == "resource"
+	data["resource-path"][0] != "{{ trustee_policy_repo }}"
+	extra_allow
+}
+{% for extra in trustee_policy_extra_rules %}
+
+# trustee_policy_extra_rules[{{ loop.index0 }}]
+{{ extra }}
+{% endfor %}
+{% endif %}

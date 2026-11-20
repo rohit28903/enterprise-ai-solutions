@@ -40,6 +40,37 @@
   ansible.builtin.set_fact:
     _cc_kbs_address: "{{ cc_kbs_address | default('', true) | trim }}"
     _cc_kbs_cert: "{{ cc_kbs_cert | default('', true) | trim }}"
+    _cc_trustee_url: >-
+      {{ 'https://' ~ (trustee_release_name | default('trustee')) ~ '-kbs.' ~ (trustee_namespace | default('trustee'))
+         ~ '.svc.cluster.local:8080' }}
+
+# trustee_enabled and no KBS set: use the in-cluster Trustee and pin its CA (read now, so the trustee
+# component must be installed first; there's no depends_on, see configs/components.yaml)
+- name: "confidential_containers | Use the in-cluster Trustee"
+  when:
+    - trustee_enabled | default(false) | bool
+    - _cc_kbs_address | length == 0 or _cc_kbs_address == _cc_trustee_url
+  block:
+    - name: "confidential_containers | Read the Trustee KBS CA"
+      kubernetes.core.k8s_info:
+        kind: Secret
+        name: "{{ trustee_tls_secret | default('', true) | trim or (trustee_cert_secret | default('trustee-kbs-tls')) }}"
+        namespace: "{{ trustee_namespace | default('trustee') }}"
+      register: _cc_trustee_tls
+      no_log: true   # holds tls.key
+
+    - name: "confidential_containers | Fail when Trustee isn't installed yet"
+      ansible.builtin.fail:
+        msg: >-
+          trustee_enabled is set but the Trustee KBS certificate secret wasn't found in namespace
+          {{ trustee_namespace | default('trustee') }}. Install trustee first
+          (toolkit_manager.sh install trustee), then re-run.
+      when: _cc_trustee_tls.resources | length == 0 or 'ca.crt' not in (_cc_trustee_tls.resources[0].data | default({}))
+
+    - name: "confidential_containers | Pin the in-cluster Trustee"
+      ansible.builtin.set_fact:
+        _cc_kbs_address: "{{ _cc_trustee_url }}"
+        _cc_kbs_cert: "{{ _cc_kbs_cert if _cc_kbs_cert | length > 0 else (_cc_trustee_tls.resources[0].data['ca.crt'] | b64decode | trim) }}"
 
 - name: "confidential_containers | Check cc_kbs_cert"
   when: _cc_kbs_cert | length > 0

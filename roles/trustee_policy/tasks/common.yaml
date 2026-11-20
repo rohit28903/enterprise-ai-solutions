@@ -1,0 +1,15 @@
+---
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# Shared by install / validate / teardown: the trustee component's settings
+# (one source of truth; global_config.yaml values still win, they are extra-vars)
+- name: "trustee_policy | Load the trustee component's settings"
+  ansible.builtin.include_vars:
+    file: "{{ role_path }}/../trustee/defaults/main.yaml"
+
+- name: "trustee_policy | Resolve names"
+  ansible.builtin.set_fact:
+    _tp_tls_secret: "{{ trustee_tls_secret | default('', true) | trim or trustee_cert_secret }}"
+    _tp_admin_secret: "{{ trustee_release_name }}-bootstrap-user-keys"
+    _tp_files_configmap: "{{ trustee_release_name }}-policy-files"
+    _tp_uploader: "{{ trustee_release_name }}-policy-uploader"
