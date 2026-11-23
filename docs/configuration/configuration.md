@@ -169,6 +169,7 @@ is left as it is (or commented out).
 | `headlamp_enabled` | Headlamp, the Kubernetes web UI, with Keycloak sign-in. Default `true`. Skipped on OpenShift, and on a BYO cluster in `apiserver` mode until `headlamp_byo_apiserver_trusted: true`. In path mode the bare domain redirects to it — see [Headlamp](headlamp.md) |
 | `keda_enabled` | KEDA event-driven autoscaling (on OpenShift: the Custom Metrics Autoscaler). Default `false` |
 | `velero_enabled` | Whether the backup mechanism (Velero) is deployed. Default `false`; needs snapshot-capable storage (`nfs` or `ceph`) |
+| `kyverno_enabled` | Kyverno policy engine (admission control), needed by `confidential_containers`. Default `false` — see [Kyverno](#kyverno) |
 | `kata_containers_enabled`, `kata_runtime` | Kata Containers microVM runtime for the Agent Toolkit sandbox. Default `false`; runtime `kata-fc` (Firecracker, default), `kata-qemu` or `both` — see [Kata Containers](#kata-containers) |
 | `kata_confidential_runtime` | A confidential runtime next to `kata_runtime`: `kata-qemu-tdx` (Intel® TDX Trust Domains) or `kata-qemu-coco-dev` (the same flow in a normal VM, for testing). Default `""` — see [Kata Containers](#kata-containers) |
 | `storage_backend` | Where persistent data lives: `local-path` (default), `nfs`, `ceph`, `netapp-trident` or `custom`. Must be shared storage for multi-node — see [Storage](#storage) |
@@ -558,6 +559,19 @@ annotations the confidential flow needs. TDX host prerequisites, limits and trou
 
 ---
 
+## Kyverno
+
+Opt-in policy engine (the `kyverno` platform component). Components that ship admission policies, such as
+`confidential_containers`, need it. See [Kyverno Policy Engine](kyverno.md).
+
+| Setting | Default | Description |
+|---|---|---|
+| `kyverno_enabled` | `false` | Install Kyverno (chart 3.9.2, Kyverno 1.19.2) in namespace `kyverno` |
+| `kyverno_admission_replicas` | `1` | Admission controller replicas; use `3` in production |
+| `kyverno_teardown_force` | `false` | Tear Kyverno down even while platform policies exist |
+
+---
+
 ## Version pinning
 
 Each component's version is pinned in its defaults file, `roles/<component>/defaults/main.yaml`
@@ -608,3 +622,4 @@ Example: `config.erag.yaml` sets Chatbot Toolkit options such as `ui_enabled`, `
 | Set up soft affinity for platform vs. inference workloads (`node_topology_enabled`) | [Node Topology & Workload Placement](node-topology.md) |
 | Go from a fresh clone to a running cluster using these settings | [Deployment Guide](../deployment/install-platform.md) |
 | Run pods in Kata VMs or Intel® TDX Trust Domains (`kata_containers_enabled`, `kata_confidential_runtime`) | [Kata & Confidential Runtime](kata-confidential-containers.md) |
+| Add admission policies with Kyverno (`kyverno_enabled`) | [Kyverno Policy Engine](kyverno.md) |

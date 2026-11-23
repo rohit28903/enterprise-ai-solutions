@@ -65,6 +65,7 @@ metrics_server_enabled: true              # kubectl top, Headlamp CPU/memory; sk
 headlamp_enabled: true                    # Kubernetes web UI, Keycloak sign-in; skipped on OpenShift, and on BYO until set up (docs/deploy/headlamp.md)
 keda_enabled: false                       # event-driven autoscaling (Custom Metrics Autoscaler on OpenShift)
 velero_enabled: false                     # backup and restore; needs CSI-snapshot storage
+kyverno_enabled: false                    # policy engine (admission control); needed by confidential_containers
 kata_containers_enabled: false            # microVM runtime for the Agent Sandbox (agent-toolkit)
 kata_runtime: "kata-fc"                   # kata-fc | kata-qemu | both
 kata_confidential_runtime: ""             # "" | kata-qemu-coco-dev (test, no TDX) | kata-qemu-tdx
