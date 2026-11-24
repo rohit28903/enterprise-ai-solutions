@@ -30,6 +30,7 @@ Start with the table. Each row is one job and one page. The sections under it ar
 | Add admission policies (opt-in) used by platform components | [Kyverno Policy Engine](configuration/kyverno.md) |
 | Run pods in a Trust Domain with an enforced contract (initdata, ConfigMap, admission policies) | [Confidential Containers Contract](configuration/confidential-containers.md) |
 | Release secrets only to Trust Domains with the approved initdata (opt-in, development in-cluster) | [Trustee Attestation (KBS)](configuration/trustee.md) |
+| Produce attestation quotes on Intel® TDX nodes (SGX device plugin, Quote Generation Service, Intel PCS registration) | [Intel® TDX Quote Service (DCAP)](configuration/tdx-qgs.md) |
 | Connect my application or framework | [Integration guide](reference/integration.md) |
 | Look up a command or flag | [CLI reference](reference/cli.md) |
 | See how a request reaches a model | [Network architecture](reference/networking.md) |

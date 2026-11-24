@@ -1,0 +1,38 @@
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+---
+# =============================================================================
+# Intel TDX quote service (DCAP) — defaults
+# =============================================================================
+# Intel's chart intel-tdx-qgs (github.com/intel/confidential-computing.tee.dcap.k8s.qgs)
+# runs the TDX Quote Generation Service on every TDX node, with the Intel SGX
+# device plugin. A TD's quote request reaches it through QEMU on the host socket
+# /var/run/tdx-qgs/qgs.socket, which Kata uses by itself when it exists at TD start.
+# In Online mode the chart registers each platform with Intel PCS (indirect
+# registration: it sends the platform manifest the BIOS provides) and stores the
+# PCK certificate in a Secret; no PCCS is needed.
+# =============================================================================
+
+tdx_qgs_chart_ref: "oci://ghcr.io/intel/intel-tdx-qgs"
+tdx_qgs_chart_version: "0.27.0"        # the chart pins its images by digest
+tdx_qgs_namespace: "intel-dcap-operator-system"
+tdx_qgs_release_name: "intel-tdx-dcap"
+
+# Online: register with Intel PCS through https_proxy. Offline / External: see the chart's README
+tdx_qgs_mode: "Online"
+
+# Nodes that run the quote service (NFD's SGX label; SGX must be on in the BIOS)
+tdx_qgs_node_selector:
+  feature.node.kubernetes.io/cpu-security.sgx.enabled: "true"
+
+# false when the cluster already runs the Intel SGX device plugin
+tdx_qgs_sgx_plugin_enabled: true
+
+# Optional Intel PCS API key: an existing Secret with key api-key in tdx_qgs_namespace
+# (create it yourself; values given to Helm are kept in its release Secrets).
+# Without one, requests share Intel's anonymous rate limit.
+tdx_qgs_pcs_api_key_secret: "intel-pcs-api-key"
+
+tdx_qgs_wait_timeout: "300s"
+# How long install waits for every TDX node's PCK certificate (Online mode)
+tdx_qgs_cert_wait_seconds: 180

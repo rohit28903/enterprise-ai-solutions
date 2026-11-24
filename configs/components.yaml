@@ -157,6 +157,16 @@ components:
     enabled: "{{ kyverno_enabled | default(false) | bool }}"
     depends_on: []
 
+  # Intel TDX quote service (DCAP: SGX device plugin + QGS), opt in, TDX nodes only. Lets TDs
+  # produce attestation quotes Trustee can verify; Kata finds its socket by itself. After NFD
+  # (its SGX label places the pods), not on OpenShift. teardown: role: the chart, then the
+  # namespace with the platform data and PCK certificates.
+  - name: tdx_qgs
+    layer: platform
+    teardown: role
+    enabled: "{{ tdx_qgs_enabled | default(false) | bool and cluster_distribution | default('kubernetes') != 'openshift' }}"
+    depends_on: [node_feature_discovery]
+
   # Trustee (KBS + attestation service), opt in. Declared before confidential_containers,
   # which pins its URL and CA into the initdata (checked at runtime). No depends_on between
   # the two: `teardown trustee` must not remove the contract. teardown: role: the data PVCs and

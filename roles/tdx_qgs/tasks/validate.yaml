@@ -1,0 +1,99 @@
+---
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# =============================================================================
+# Intel TDX quote service (DCAP) — Validate
+# =============================================================================
+# On every node matching tdx_qgs_node_selector: SGX resources advertised, a PCK
+# certificate (unless External mode, where they come from outside), and a Ready
+# QGS pod. Its probe checks /var/run/tdx-qgs/qgs.socket in the host folder it
+# mounts, so Ready also means the socket Kata uses exists on that node.
+# =============================================================================
+
+- name: "tdx_qgs | validate | Find the nodes for the quote service"
+  kubernetes.core.k8s_info:
+    kind: Node
+    label_selectors:
+      - "{% for k, v in tdx_qgs_node_selector.items() %}{{ k }}={{ v }}{{ ',' if not loop.last else '' }}{% endfor %}"
+  register: _val_qgs_nodes
+
+- name: "tdx_qgs | validate | No SGX node"
+  ansible.builtin.debug:
+    msg: "WARNING: no node matches {{ tdx_qgs_node_selector }}: nothing to validate (TDs can't produce quotes)"
+  when: _val_qgs_nodes.resources | length == 0
+
+- name: "tdx_qgs | validate | Check the quote service"
+  when: _val_qgs_nodes.resources | length > 0
+  vars:
+    _names: "{{ _val_qgs_nodes.resources | map(attribute='metadata.name') | list }}"
+  block:
+    - name: "tdx_qgs | validate | Assert every SGX node advertises the SGX resources"
+      vars:
+        _no_sgx: >-
+          {{ _val_qgs_nodes.resources
+             | rejectattr('status.allocatable', 'contains', 'sgx.intel.com/enclave')
+             | map(attribute='metadata.name') | list }}
+      ansible.builtin.assert:
+        that: _no_sgx | length == 0
+        fail_msg: >-
+          Node(s) {{ _no_sgx | join(', ') }} don't advertise sgx.intel.com/enclave: the SGX device plugin isn't
+          running there (kubectl -n {{ tdx_qgs_namespace }} get pods -l app.kubernetes.io/name=intel-sgx-plugin)
+        success_msg: "SGX resources on {{ _names | join(', ') }}"
+
+    - name: "tdx_qgs | validate | Read each node's platform data"
+      kubernetes.core.k8s_info:
+        kind: Secret
+        namespace: "{{ tdx_qgs_namespace }}"
+        label_selectors:
+          - type=platform-data
+          - "trustedservices.intel.com/node={{ item }}"
+      register: _val_qgs_platform
+      loop: "{{ _names }}"
+      when: tdx_qgs_mode != 'External'
+
+    - name: "tdx_qgs | validate | Read each node's PCK certificate"
+      kubernetes.core.k8s_info:
+        kind: Secret
+        namespace: "{{ tdx_qgs_namespace }}"
+        name: "{{ item.resources[0].metadata.name }}-pck"
+      register: _val_qgs_pck
+      loop: "{{ _val_qgs_platform.results | default([]) | selectattr('resources', 'defined') | selectattr('resources') | list }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: tdx_qgs_mode != 'External'
+
+    - name: "tdx_qgs | validate | Assert every node has its PCK certificate"
+      vars:
+        _have: "{{ _val_qgs_pck.results | default([]) | selectattr('resources', 'defined') | selectattr('resources')
+                   | map(attribute='item.item') | list }}"
+      ansible.builtin.assert:
+        that: _names | difference(_have) | length == 0
+        fail_msg: >-
+          No PCK certificate for {{ _names | difference(_have) | join(', ') }}: those TDs can't produce verifiable
+          quotes. Re-run install tdx_qgs for Intel PCS's answer
+          (or: kubectl -n {{ tdx_qgs_namespace }} logs deploy/{{ tdx_qgs_release_name }}-registrar)
+        success_msg: "PCK certificate for {{ _have | join(', ') }}"
+      when: tdx_qgs_mode != 'External'
+
+    - name: "tdx_qgs | validate | Get the quote service DaemonSet"
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: DaemonSet
+        namespace: "{{ tdx_qgs_namespace }}"
+        name: "{{ tdx_qgs_release_name }}-qgs"
+      register: _val_qgs_ds
+
+    - name: "tdx_qgs | validate | Assert a Ready quote service on every SGX node"
+      vars:
+        _st: "{{ (_val_qgs_ds.resources | first | default({})).status | default({}) }}"
+      ansible.builtin.assert:
+        that:
+          - _val_qgs_ds.resources | length == 1
+          - (_st.desiredNumberScheduled | default(0) | int) == (_names | length)
+          - (_st.numberReady | default(0) | int) == (_names | length)
+        fail_msg: >-
+          The quote service isn't Ready on every SGX node ({{ _st.numberReady | default(0) }} of
+          {{ _names | length }} Ready, {{ _st.desiredNumberScheduled | default(0) }} scheduled). Without it,
+          /var/run/tdx-qgs/qgs.socket is missing and TDs can't get quotes
+          (kubectl -n {{ tdx_qgs_namespace }} get pods -l app=intel-tdx-qgs)
+        success_msg: "Quote service Ready on {{ _st.numberReady }} node(s); socket /var/run/tdx-qgs/qgs.socket"

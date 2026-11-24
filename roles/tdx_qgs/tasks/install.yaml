@@ -1,0 +1,213 @@
+---
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# =============================================================================
+# Intel TDX quote service (DCAP) — Install
+# =============================================================================
+# 1. finds the TDX/SGX nodes (tdx_qgs_node_selector); none: skip with a message
+# 2. namespace (Pod Security privileged: the pods use the SGX devices, a host
+#    folder for the socket and the EFI variables)
+# 3. Intel's chart: SGX device plugin + QGS DaemonSet (+ registrar in Online mode)
+# 4. waits for every node's PCK certificate. If Intel PCS refuses a platform,
+#    fails with Intel's error (e.g. PackageNotFound: CPUs Intel PCS doesn't know,
+#    as on pre-production parts)
+# 5. waits until the QGS pods are Ready (their probe checks the host socket)
+# =============================================================================
+
+- name: "tdx_qgs | Find the nodes for the quote service"
+  kubernetes.core.k8s_info:
+    kind: Node
+    label_selectors:
+      - "{% for k, v in tdx_qgs_node_selector.items() %}{{ k }}={{ v }}{{ ',' if not loop.last else '' }}{% endfor %}"
+  register: _qgs_nodes
+
+- name: "tdx_qgs | No SGX node — skipping the quote service"
+  ansible.builtin.debug:
+    msg: >-
+      tdx_qgs_enabled is true but no node matches {{ tdx_qgs_node_selector }}
+      (SGX off in the BIOS, or Node Feature Discovery not running): the quote service is not installed.
+      TDs can't produce attestation quotes on these nodes.
+  when: _qgs_nodes.resources | length == 0
+
+- name: "tdx_qgs | Install the quote service"
+  when: _qgs_nodes.resources | length > 0
+  vars:
+    _qgs_node_names: "{{ _qgs_nodes.resources | map(attribute='metadata.name') | list }}"
+  block:
+    - name: "tdx_qgs | Create namespace"
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: "{{ tdx_qgs_namespace }}"
+            labels:
+              app.kubernetes.io/managed-by: agentic-ai-stack
+              pod-security.kubernetes.io/enforce: privileged
+              pod-security.kubernetes.io/audit: restricted
+              pod-security.kubernetes.io/warn: restricted
+
+    # Only Intel PCS answers logged from now on count, so an old refusal in the registrar's log can't stop a re-run
+    - name: "tdx_qgs | Record the start of this run"
+      ansible.builtin.set_fact:
+        _qgs_run_start: "{{ now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') }}"
+
+    - name: "tdx_qgs | Install Intel's TDX DCAP chart {{ tdx_qgs_chart_version }}"
+      kubernetes.core.helm:
+        name: "{{ tdx_qgs_release_name }}"
+        chart_ref: "{{ tdx_qgs_chart_ref }}"
+        chart_version: "{{ tdx_qgs_chart_version }}"
+        release_namespace: "{{ tdx_qgs_namespace }}"
+        # One values dict, so an unchanged release is not upgraded on every run
+        values:
+          tdxQuoteGenerationService:
+            mode: "{{ tdx_qgs_mode }}"
+          global:
+            nodeSelector: "{{ tdx_qgs_node_selector }}"
+          intel-sgx-plugin:
+            enabled: "{{ tdx_qgs_sgx_plugin_enabled | bool }}"
+          pcsApiKey:
+            secretName: "{{ tdx_qgs_pcs_api_key_secret }}"
+          # The registrar reaches Intel PCS (api.trustedservices.intel.com) through the proxy
+          registrar:
+            extraEnv:
+              - {name: HTTPS_PROXY, value: "{{ https_proxy | default('') }}"}
+              - {name: https_proxy, value: "{{ https_proxy | default('') }}"}
+              - {name: NO_PROXY, value: "{{ no_proxy | default('') }}"}
+              - {name: no_proxy, value: "{{ no_proxy | default('') }}"}
+        wait: false
+        timeout: "{{ helm_timeout }}"
+      environment:
+        https_proxy: "{{ https_proxy | default('') }}"
+        http_proxy: "{{ http_proxy | default('') }}"
+        no_proxy: "{{ no_proxy | default('') }}"
+      register: _qgs_helm
+      until: _qgs_helm is succeeded
+      retries: "{{ helm_retries }}"
+      delay: 15
+
+    - name: "tdx_qgs | Wait for the SGX device plugin"
+      ansible.builtin.command: >-
+        kubectl -n {{ tdx_qgs_namespace }} rollout status daemonset/intel-sgx-plugin
+        --timeout={{ tdx_qgs_wait_timeout }}
+      changed_when: false
+      when: tdx_qgs_sgx_plugin_enabled | bool
+
+    # Per node: the platform data read from its BIOS (a Secret labelled with the
+    # node), then its PCK certificate in "<that Secret's name>-pck" once Intel PCS answered
+    - name: "tdx_qgs | Read each node's platform data"
+      kubernetes.core.k8s_info:
+        kind: Secret
+        namespace: "{{ tdx_qgs_namespace }}"
+        label_selectors:
+          - type=platform-data
+          - "trustedservices.intel.com/node={{ item }}"
+      register: _qgs_platform
+      until: _qgs_platform.resources | length > 0
+      retries: 24
+      delay: 5
+      failed_when: false
+      loop: "{{ _qgs_node_names }}"
+      when: tdx_qgs_mode != 'External'
+
+    # Without platform data (the BIOS's registration request, read through the SGX plugin) no PCK can come
+    - name: "tdx_qgs | Fail when a node has no platform data"
+      vars:
+        _without: >-
+          {{ _qgs_platform.results | default([]) | rejectattr('resources', 'defined') | map(attribute='item') | list
+             + (_qgs_platform.results | default([]) | selectattr('resources', 'defined') | rejectattr('resources')
+                | map(attribute='item') | list) }}
+      ansible.builtin.fail:
+        msg: >-
+          No platform data for node(s) {{ _without | join(', ') }} after 2 minutes, so they can't be registered with
+          Intel PCS. The platform data is the BIOS's SGX registration request (UEFI variable SgxRegistrationServerRequest),
+          read by the chart through the SGX device plugin: check SGX is enabled in the BIOS (with SGX auto MP
+          registration), the SGX plugin pod runs on the node, and kubectl -n {{ tdx_qgs_namespace }} get secrets -l
+          type=platform-data.
+      when:
+        - tdx_qgs_mode != 'External'
+        - _without | length > 0
+
+    # Stops as soon as the certificate is there, or (Online) the registrar logged a lasting refusal from Intel PCS
+    # during this run; rate limits and server errors are retried by it. With several nodes, one node's refusal ends
+    # the others' wait too (the registrar's log doesn't say which platform an answer is for); install fails then
+    # anyway and names every node still without a certificate.
+    - name: "tdx_qgs | Wait for each node's PCK certificate (or Intel PCS's refusal)"
+      ansible.builtin.shell: |
+        set -o pipefail
+        end=$((SECONDS + {{ tdx_qgs_cert_wait_seconds | int }}))
+        while [ "$SECONDS" -lt "$end" ]; do
+          if kubectl -n {{ tdx_qgs_namespace }} get secret {{ item.resources[0].metadata.name }}-pck >/dev/null 2>&1; then
+            echo present; exit 0
+          fi
+        {% if tdx_qgs_mode == 'Online' %}
+          refusals=$(kubectl -n {{ tdx_qgs_namespace }} logs deploy/{{ tdx_qgs_release_name }}-registrar --since-time={{ _qgs_run_start }} 2>/dev/null \
+                     | grep -o 'Error-Code: [A-Za-z]*' | grep -v -c -E 'TooManyRequests|ServiceUnavailable|InternalServerError' || true)
+          if [ "${refusals:-0}" -gt 0 ]; then
+            echo refused; exit 0
+          fi
+        {% endif %}
+          sleep 10
+        done
+        echo timeout
+      args:
+        executable: /bin/bash
+      register: _qgs_pck
+      changed_when: false
+      loop: "{{ _qgs_platform.results | default([]) | selectattr('resources', 'defined') | selectattr('resources') | list }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: tdx_qgs_mode != 'External'
+
+    - name: "tdx_qgs | Nodes without a PCK certificate"
+      ansible.builtin.set_fact:
+        _qgs_missing: >-
+          {{ _qgs_node_names | difference(_qgs_pck.results | default([]) | selectattr('stdout', 'defined')
+             | selectattr('stdout', 'eq', 'present') | map(attribute='item.item') | list) }}
+      when: tdx_qgs_mode != 'External'
+
+    - name: "tdx_qgs | Read the registrar's answer from Intel PCS"
+      kubernetes.core.k8s_log:
+        namespace: "{{ tdx_qgs_namespace }}"
+        kind: Deployment
+        name: "{{ tdx_qgs_release_name }}-registrar"
+      register: _qgs_registrar_log
+      failed_when: false
+      when:
+        - tdx_qgs_mode == 'Online'
+        - _qgs_missing | default([]) | length > 0
+
+    - name: "tdx_qgs | Fail when a node has no PCK certificate"
+      vars:
+        _pcs_errors: "{{ (_qgs_registrar_log.log | default(''))
+                         | regex_findall('Error-Code: [A-Za-z]+, Error-Message: [^)]*') | unique | list }}"
+      ansible.builtin.fail:
+        msg: |-
+          No PCK certificate for node(s) {{ _qgs_missing | join(', ') }}, so their TDs can't produce attestation quotes.
+          {% if _pcs_errors | length > 0 %}
+          Intel PCS answered: {{ _pcs_errors | join('; ') }}
+          {% if _pcs_errors | select('search', 'PackageNotFound') | list | length > 0 %}
+          PackageNotFound: Intel PCS doesn't recognise the platform's CPUs. Pre-production (sample) CPUs are known
+          only to Intel's sandbox PCS; this chart's registrar talks to the production service. Use a platform
+          with production CPUs, or provision the certificate yourself (tdx_qgs_mode: External).
+          {% endif %}
+          {% elif tdx_qgs_mode == 'Online' %}
+          The registrar logged no Intel PCS answer: check that it reaches api.trustedservices.intel.com through
+          https_proxy (kubectl -n {{ tdx_qgs_namespace }} logs deploy/{{ tdx_qgs_release_name }}-registrar).
+          {% else %}
+          Offline mode: provision the PCK certificates as described in the chart's README.
+          {% endif %}
+      when: _qgs_missing | default([]) | length > 0
+
+    - name: "tdx_qgs | Wait for the quote service"
+      ansible.builtin.command: >-
+        kubectl -n {{ tdx_qgs_namespace }} rollout status daemonset/{{ tdx_qgs_release_name }}-qgs
+        --timeout={{ tdx_qgs_wait_timeout }}
+      changed_when: false
+
+    - name: "tdx_qgs | Summary"
+      ansible.builtin.debug:
+        msg:
+          - "Quote service on {{ _qgs_node_names | join(', ') }} ({{ tdx_qgs_mode }} mode), socket /var/run/tdx-qgs/qgs.socket"
+          - "TDs started before now still use the old quote path: restart them (warm pools follow a contract change)"

@@ -71,6 +71,7 @@ kata_runtime: "kata-fc"                   # kata-fc | kata-qemu | both
 kata_confidential_runtime: ""             # "" | kata-qemu-coco-dev (test, no TDX) | kata-qemu-tdx
 confidential_containers_enabled: false    # contract for confidential pods: initdata + admission policies (needs kyverno_enabled)
 trustee_enabled: false                    # in-cluster Trustee KBS, development only (needs cert_manager); production: kbs_address + cc_kbs_cert
+tdx_qgs_enabled: false                    # Intel TDX quote service (DCAP) on SGX/TDX nodes: real attestation quotes; registers each platform with Intel PCS
 # Inference layer: true deploys the catalog models marked autodeploy: true in env/<name>/models.yaml.
 # Commented: an active line here overrides config.inference.yaml. Docs: https://github.com/intel/inference-toolkit/blob/main/docs/configuration/catalog.md#auto-deploy-on-install
 # llm_services_deploy_models: false

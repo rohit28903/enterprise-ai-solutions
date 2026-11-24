@@ -173,7 +173,8 @@ cluster.
 ## Limits
 
 - **Real TDX evidence needs Intel's quote generation service** (QGS, part of Intel DCAP) and SGX on the TDX
-  hosts. That is not installed by these components yet. Without it a TD can't produce a quote.
+  hosts: the `tdx_qgs` component installs them ([Intel® TDX Quote Service (DCAP)](tdx-qgs.md)). Without it a TD
+  can't produce a quote.
 - On coco-dev (no TEE) the initdata digest the KBS sees is the one the TD **reports**, not one the hardware
   vouches for. The flow works, but it proves nothing against a hostile host. On TDX the digest comes from the
   hardware quote (MRCONFIGID).

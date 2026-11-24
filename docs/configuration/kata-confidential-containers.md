@@ -195,7 +195,7 @@ spec:
 - **The image lives in VM memory (confidential runtimes).** With no shared filesystem, the guest unpacks the image
   into its own RAM: the Agent Sandbox image (163 MB compressed) takes about 530 MiB. Include it in the memory limit.
 - **No `kubectl port-forward`** into Kata pods (kata-containers issue #1693).
-- **Attestation** (proving a pod runs in a real TD before releasing secrets): see [Trustee Attestation (KBS)](trustee.md).
+- **Attestation** (proving a pod runs in a real TD before releasing secrets): see [Trustee Attestation (KBS)](trustee.md); on TDX nodes, quotes need the [Intel® TDX Quote Service (DCAP)](tdx-qgs.md).
 - **Policy and initdata** (no `kubectl exec`, only approved pods in opted-in namespaces) come from the
   [Confidential Containers Contract](confidential-containers.md) component.
 

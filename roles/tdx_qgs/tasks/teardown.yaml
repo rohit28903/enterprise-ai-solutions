@@ -1,0 +1,62 @@
+---
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# =============================================================================
+# Intel TDX quote service (DCAP) — Teardown
+# =============================================================================
+# Uninstalls the chart, then deletes the namespace with the platform data and
+# PCK certificates (a reinstall registers again). A user-created PCS API key
+# Secret keeps the namespace: it is left for the next install.
+# Running TDs keep running; they can't get new quotes until it is back.
+# =============================================================================
+
+- name: "tdx_qgs | teardown | Uninstall the chart"
+  kubernetes.core.helm:
+    name: "{{ tdx_qgs_release_name }}"
+    release_namespace: "{{ tdx_qgs_namespace }}"
+    state: absent
+    wait: true
+    timeout: "{{ helm_timeout }}"
+
+- name: "tdx_qgs | teardown | Look for a PCS API key Secret"
+  kubernetes.core.k8s_info:
+    kind: Secret
+    namespace: "{{ tdx_qgs_namespace }}"
+    name: "{{ tdx_qgs_pcs_api_key_secret }}"
+  register: _qgs_td_key
+
+- name: "tdx_qgs | teardown | Delete the platform data and PCK certificates"
+  kubernetes.core.k8s:
+    state: absent
+    api_version: v1
+    kind: Secret
+    namespace: "{{ tdx_qgs_namespace }}"
+    label_selectors: ["{{ item }}"]
+  loop: ["type=platform-data", "fmspc"]
+  when: _qgs_td_key.resources | length > 0
+
+# The registrar's platform index has no label; without it the next install starts from a clean state
+- name: "tdx_qgs | teardown | Delete the registrar's platform index"
+  kubernetes.core.k8s:
+    state: absent
+    api_version: v1
+    kind: Secret
+    namespace: "{{ tdx_qgs_namespace }}"
+    name: piid-index
+  when: _qgs_td_key.resources | length > 0
+
+- name: "tdx_qgs | teardown | Delete the namespace"
+  kubernetes.core.k8s:
+    state: absent
+    kind: Namespace
+    name: "{{ tdx_qgs_namespace }}"
+    wait: true
+    wait_timeout: 300
+  when: _qgs_td_key.resources | length == 0
+
+- name: "tdx_qgs | teardown | Summary"
+  ansible.builtin.debug:
+    msg: >-
+      Quote service removed. {{ ('Kept namespace ' ~ tdx_qgs_namespace ~ ' for Secret ' ~ tdx_qgs_pcs_api_key_secret ~ '.')
+      if _qgs_td_key.resources | length > 0 else ('Namespace ' ~ tdx_qgs_namespace ~ ' deleted.') }}
+      Running TDs can't get new quotes until it is reinstalled.
